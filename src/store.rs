@@ -516,6 +516,35 @@ mod test {
     }
 
     #[tokio::test]
+    async fn send_all_delivers_actions_in_order() {
+        #[derive(Debug)]
+        enum A {
+            Start,
+            Push(u8),
+        }
+
+        struct F;
+        impl Reducer for F {
+            type State = Vec<u8>;
+            type Action = A;
+            fn reduce(&self, state: &mut Vec<u8>, action: A) -> Effect<A> {
+                match action {
+                    A::Start => Effect::send_all([A::Push(1), A::Push(2), A::Push(3)]),
+                    A::Push(n) => {
+                        state.push(n);
+                        Effect::none()
+                    }
+                }
+            }
+        }
+
+        let store = Store::new(F, Vec::new());
+        store.send(A::Start);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(*store.state(), vec![1, 2, 3], "send_all must preserve order");
+    }
+
+    #[tokio::test]
     async fn cancel_stops_an_in_flight_effect() -> anyhow::Result<()> {
         #[derive(Hash, PartialEq, Eq)]
         struct Ticker;

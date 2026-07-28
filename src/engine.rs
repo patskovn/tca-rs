@@ -198,7 +198,9 @@ where
                 pending.push((process(data, action), cancel_id));
             }
             EffectValue::Merge(effects) => {
-                pending.extend(effects.into_iter().map(|e| (e, cancel_id.clone())));
+                // `pending` is a stack, so push in reverse to pop in order.
+                // `send_all` documents that actions arrive in order.
+                pending.extend(effects.into_iter().rev().map(|e| (e, cancel_id.clone())));
             }
             EffectValue::Cancellable { inner, id } => {
                 pending.push((*inner, Some(id)));
