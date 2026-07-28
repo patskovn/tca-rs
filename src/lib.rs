@@ -1,18 +1,62 @@
+//! The Composable Architecture — a library for building applications in a
+//! consistent and understandable way, with composition, testing, and
+//! ergonomics in mind.
+//!
+//! Heavily inspired by [TCA for Swift](https://github.com/pointfreeco/swift-composable-architecture).
+//!
+//! # The pieces
+//!
+//! * [`Reducer`] evolves `State` given an `Action`, returning an [`Effect`].
+//! * [`Effect`] describes work for the store to run: async jobs, further
+//!   actions, cancellation.
+//! * [`Store`] owns the state and runs the loop; [`Store::scope`] derives
+//!   child stores for subviews.
+//! * [`Scope`] and [`ReducerExt`] compose reducers.
+//! * [`TestStore`] drives a reducer synchronously with exhaustive assertions.
+//!
+//! # Composing features
+//!
+//! Reducers are values, so a parent embeds its children with [`Scope`] and
+//! handles its own actions in the tail:
+//!
+//! ```rust ignore
+//! Scope::new(|s: &mut State| &mut s.child, case!(Action::Child), child::Feature)
+//!     .on_delegate(case!(child::Action::Delegated), |state, delegated| {
+//!         // the parent reacts; the child never sees its own delegates
+//!     })
+//!     .or_else(|state, action| match action {
+//!         // only the parent's own actions reach here
+//!     })
+//!     .reduce(state, action)
+//! ```
+//!
+//! Composition **routes** rather than broadcasts: each action goes to the first
+//! reducer in the chain that claims it. Rust ownership makes this the only
+//! option — an owned action cannot be handed to two reducers — and it matches
+//! how feature `match` arms are written anyway.
+
 mod action_mapper;
 mod action_sender;
+mod cancellation;
+mod case_path;
 mod change_observer;
 mod effect;
 mod engine;
 mod event_sender_holder;
 mod reducer;
+mod scope;
 mod state_mapper;
 mod state_provider;
 mod store;
-mod store_event;
+mod test_store;
 
-pub use action_sender::ActionSender;
+pub use action_sender::{ActionSender, AnyActionSender};
+pub use cancellation::CancelId;
+pub use case_path::CasePath;
 pub use change_observer::ChangeObserver;
 pub use effect::Effect;
-pub use reducer::Reducer;
-pub use state_provider::StateProvider;
+pub use reducer::{Combine, Reducer, ReducerExt, ReducerFn, reducer_fn};
+pub use scope::{Scope, ScopeWithDelegate};
+pub use state_provider::{BorrowedState, StateProvider};
 pub use store::Store;
+pub use test_store::TestStore;

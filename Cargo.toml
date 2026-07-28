@@ -1,27 +1,37 @@
 [package]
 name = "tca-rs"
-version = "0.1.0"
-edition = "2021"
+version = "0.2.0"
+edition = "2024"
 authors = ["Nikita Patskov <patskovn@gmail.com>"]
 description = "The Composable Architecture (TCA, for short) is a library for building applications in a consistent and understandable way, with composition, testing, and ergonomics in mind."
 license = "MIT"
-homepage = "https://github.com/patskovn/tca-rs.git"
+homepage = "https://github.com/patskovn/tca-rs"
+repository = "https://github.com/patskovn/tca-rs"
+readme = "Readme.md"
+keywords = ["tui", "architecture", "reducer", "state", "composable"]
+categories = ["gui", "asynchronous", "rust-patterns"]
+
+# `benches/mod.rs` would otherwise be auto-discovered as a second, redundant
+# bench target that compiles everything under `cfg(test)` and uses none of it.
+autobenches = false
 
 [lib]
 name = "tca"
 
+[dependencies]
+futures = "0.3.30"
+log = "0.4.22"
+parking_lot = "0.12.3"
+# Deliberately not `features = ["full"]`: the library needs the reducer loop
+# (`rt`), channels (`sync`) and `select!` (`macros`), and nothing else. `full`
+# would pull fs/net/process/signal onto every consumer.
+tokio = { version = "1.39.2", features = ["rt", "sync", "macros"] }
+
 [dev-dependencies]
+anyhow = "1.0.86"
 criterion = { version = "0.5", features = ["html_reports", "async_tokio"] }
+tokio = { version = "1.39.2", features = ["rt-multi-thread", "macros", "time"] }
 
 [[bench]]
 name = "benchmark"
 harness = false
-
-[dependencies]
-anyhow = "1.0.86"
-async-trait = "0.1.81"
-futures = "0.3.30"
-lock_api = "0.4.12"
-log = "0.4.22"
-parking_lot = "0.12.3"
-tokio = { version = "1.39.2", features = ["full"] }
