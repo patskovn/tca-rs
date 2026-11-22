@@ -1,19 +1,14 @@
-use std::any::Any;
-use std::ops::Deref;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
-use crate::StateProvider;
-use crate::action_mapper::ActionMapper;
-use crate::action_sender::{ActionSender, AnyActionSender};
+use crate::action_sender::ActionSender;
 use crate::change_observer::ChangeObserver;
+use crate::engine::Engine;
 use crate::reducer::Reducer;
-use crate::state_mapper::{OptionalStateMapper, StateMapper};
-use crate::state_provider::{AnyStateProvider, BorrowedState};
-
-use super::engine::StoreEngine;
+use crate::state_provider::{BorrowedState, StateProvider};
 
 /// The runtime that powers an application: it owns the state, runs the reducer,
 /// and executes effects.
@@ -46,7 +41,19 @@ use super::engine::StoreEngine;
 ///
 /// `Store` is a cheap handle: cloning and scoping both just share the engine.
 /// The engine runs until every handle derived from it — root, clones, and
-/// scoped children alike — has been dropped.
+/// scoped children alike — has been dropped, or until it quits.
+///
+/// An effect that holds a handle keeps the engine running for as long as the
+/// effect does. Effects are given a sender for exactly this reason: use that
+/// rather than capturing the store.
+///
+/// # When it stops
+///
+/// The store stops when a reducer returns [`Effect::quit`](crate::Effect::quit),
+/// and also if a reducer panics. Either way its effects are ended, observers
+/// are told ([`observe`](Store::observe) closes), and actions sent afterwards
+/// are dropped. The state stays readable, as the last reducer left it — which
+/// after a panic may be halfway through a change.
 ///
 /// # Thread safety
 ///
@@ -57,49 +64,125 @@ where
     Action: Send + 'static,
     State: Send + Sync + 'static,
 {
-    inner: Arc<StoreInner<State, Action>>,
+    inner: Arc<dyn Inner<State, Action>>,
 }
 
-enum StoreInner<State, Action>
-where
-    Action: Send + 'static,
-    State: Send + Sync + 'static,
-{
-    Root(RootStore<State, Action>),
-    Scoped(ScopedStore<State, Action>),
+/// What a store is underneath: the engine itself, or a view onto a parent.
+trait Inner<State, Action>: Send + Sync {
+    fn state(&self) -> BorrowedState<'_, State>;
+    fn send(&self, action: Action);
+    fn observe(&self) -> watch::Receiver<u64>;
 }
 
-struct RootStore<State, Action>
-where
-    Action: Send + 'static,
-    State: Send + Sync + 'static,
-{
-    engine: StoreEngine<State, Action>,
+/// The store the engine was started for. Dropped when the last handle
+/// derived from it is, which stops the engine.
+struct Root<State, Action: Send + 'static> {
+    engine: Arc<Engine<State, Action>>,
     run_loop: AbortHandle,
 }
 
-impl<State, Action> Drop for RootStore<State, Action>
-where
-    Action: Send + 'static,
-    State: Send + Sync + 'static,
-{
+impl<State, Action: Send + 'static> Drop for Root<State, Action> {
     fn drop(&mut self) {
         self.run_loop.abort();
     }
 }
 
-struct ScopedStore<State, Action>
+impl<State, Action> Inner<State, Action> for Root<State, Action>
 where
     Action: Send + 'static,
     State: Send + Sync + 'static,
 {
-    state_provider: Arc<AnyStateProvider<State>>,
-    action_sender: Arc<AnyActionSender<Action>>,
-    change_observer: Arc<dyn ChangeObserver + Send + Sync>,
-    /// Keeps the store this one was derived from alive. Without it, dropping
-    /// the root would abort the engine while children were still sending into
-    /// it, and their actions would vanish silently.
-    _parent: Arc<dyn Any + Send + Sync>,
+    fn state(&self) -> BorrowedState<'_, State> {
+        self.engine.state()
+    }
+
+    fn send(&self, action: Action) {
+        self.engine.send(action);
+    }
+
+    fn observe(&self) -> watch::Receiver<u64> {
+        self.engine.observe()
+    }
+}
+
+/// A view onto part of a parent store.
+///
+/// Holding the parent keeps the engine running: without that, dropping the
+/// root would stop it while children were still sending into it, and their
+/// actions would vanish silently.
+struct Scoped<ParentState, ParentAction, ToState, ToAction, ChildAction>
+where
+    ParentAction: Send + 'static,
+    ParentState: Send + Sync + 'static,
+{
+    parent: Store<ParentState, ParentAction>,
+    to_state: ToState,
+    to_action: ToAction,
+    _child: PhantomData<fn(ChildAction)>,
+}
+
+impl<ParentState, ParentAction, ToState, ToAction, ChildState, ChildAction>
+    Inner<ChildState, ChildAction>
+    for Scoped<ParentState, ParentAction, ToState, ToAction, ChildAction>
+where
+    ParentAction: Send + 'static,
+    ParentState: Send + Sync + 'static,
+    ToState: Fn(&ParentState) -> &ChildState + Send + Sync,
+    ToAction: Fn(ChildAction) -> ParentAction + Send + Sync,
+{
+    fn state(&self) -> BorrowedState<'_, ChildState> {
+        BorrowedState::map(self.parent.state(), &self.to_state)
+    }
+
+    fn send(&self, action: ChildAction) {
+        self.parent.send((self.to_action)(action));
+    }
+
+    fn observe(&self) -> watch::Receiver<u64> {
+        self.parent.observe()
+    }
+}
+
+/// A view onto part of a parent store that may not be there: what
+/// [`Store::scope_if_some`] hands to its closure.
+struct ScopedIfSome<ParentState, ParentAction, ToState, ToAction, ChildAction>
+where
+    ParentAction: Send + 'static,
+    ParentState: Send + Sync + 'static,
+{
+    parent: Store<ParentState, ParentAction>,
+    to_state: ToState,
+    to_action: ToAction,
+    _child: PhantomData<fn(ChildAction)>,
+}
+
+impl<ParentState, ParentAction, ToState, ToAction, ChildState, ChildAction>
+    Inner<ChildState, ChildAction>
+    for ScopedIfSome<ParentState, ParentAction, ToState, ToAction, ChildAction>
+where
+    ParentAction: Send + 'static,
+    ParentState: Send + Sync + 'static,
+    ToState: Fn(&ParentState) -> Option<&ChildState> + Send + Sync,
+    ToAction: Fn(ChildAction) -> ParentAction + Send + Sync,
+{
+    fn state(&self) -> BorrowedState<'_, ChildState> {
+        // Inside the closure this cannot fail: `scope_if_some` found the
+        // state there and holds a read guard, so no reducer has run since.
+        BorrowedState::try_map(self.parent.state(), &self.to_state).unwrap_or_else(|_| {
+            panic!(
+                "the state behind a store from `scope_if_some` is gone: the store was \
+                 kept after the closure it was given to had returned"
+            )
+        })
+    }
+
+    fn send(&self, action: ChildAction) {
+        self.parent.send((self.to_action)(action));
+    }
+
+    fn observe(&self) -> watch::Receiver<u64> {
+        self.parent.observe()
+    }
 }
 
 impl<State, Action> Store<State, Action>
@@ -115,83 +198,51 @@ where
     where
         R: Reducer<State = State, Action = Action> + Send + Sync + 'static,
     {
-        let engine = StoreEngine::new(reducer, state);
-        let run_loop = engine.run_loop();
+        let (engine, run_loop) = Engine::start(reducer, state);
         Self {
-            inner: Arc::new(StoreInner::Root(RootStore { engine, run_loop })),
+            inner: Arc::new(Root { engine, run_loop }),
         }
     }
 
     /// Borrows the current state.
     ///
     /// The returned guard holds a read lock: drop it promptly, and never hold
-    /// it across an `.await`.
+    /// it across an `.await`. Reducers run under the write lock, so reading
+    /// a store's state from inside one of its own reducers deadlocks.
     pub fn state(&self) -> BorrowedState<'_, State> {
-        match self.inner.as_ref() {
-            StoreInner::Root(root) => root.engine.state(),
-            StoreInner::Scoped(scoped) => scoped.state_provider.state(),
-        }
+        self.inner.state()
     }
 
     /// Queues an action to be reduced.
+    ///
+    /// The action is reduced by the store's own task, not by this call, so
+    /// the state read back straight afterwards may not show it yet.
     pub fn send(&self, action: Action) {
-        match self.inner.as_ref() {
-            StoreInner::Root(root) => ActionSender::send(&root.engine, action),
-            StoreInner::Scoped(scoped) => scoped.action_sender.send(action),
-        }
+        self.inner.send(action);
     }
 
     /// Subscribes to state changes. See [`ChangeObserver`].
     pub fn observe(&self) -> watch::Receiver<u64> {
-        match self.inner.as_ref() {
-            StoreInner::Root(root) => root.engine.observe(),
-            StoreInner::Scoped(scoped) => scoped.change_observer.observe(),
-        }
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn parts(
-        &self,
-    ) -> (
-        Box<dyn StateProvider<State = State> + Sync>,
-        Box<dyn ActionSender<SendableAction = Action> + Sync>,
-        Arc<dyn ChangeObserver + Send + Sync>,
-    ) {
-        match self.inner.as_ref() {
-            StoreInner::Root(root) => (
-                Box::new(root.engine.clone()),
-                Box::new(root.engine.clone()),
-                Arc::new(root.engine.clone()),
-            ),
-            StoreInner::Scoped(scoped) => (
-                Box::new(scoped.state_provider.clone()),
-                Box::new(scoped.action_sender.clone()),
-                scoped.change_observer.clone(),
-            ),
-        }
+        self.inner.observe()
     }
 
     /// Derives a store over a child's state and actions.
     pub fn scope<ChildState, ChildAction>(
         &self,
-        state: impl Fn(&State) -> &ChildState + Clone + Send + Sync + 'static,
+        state: impl Fn(&State) -> &ChildState + Send + Sync + 'static,
         action: impl Fn(ChildAction) -> Action + Send + Sync + 'static,
     ) -> Store<ChildState, ChildAction>
     where
         ChildState: Send + Sync + 'static,
         ChildAction: Send + 'static,
     {
-        let (state_provider, action_sender, change_observer) = self.parts();
-        let mapped_state = AnyStateProvider::new(Box::new(StateMapper::new(state_provider, state)));
-        let mapped_sender = AnyActionSender::new(Box::new(ActionMapper::new(action_sender, action)));
-
         Store {
-            inner: Arc::new(StoreInner::Scoped(ScopedStore {
-                state_provider: Arc::new(mapped_state),
-                action_sender: Arc::new(mapped_sender),
-                change_observer,
-                _parent: self.inner.clone(),
-            })),
+            inner: Arc::new(Scoped {
+                parent: self.clone(),
+                to_state: state,
+                to_action: action,
+                _child: PhantomData,
+            }),
         }
     }
 
@@ -214,9 +265,13 @@ where
     /// A read guard on the parent is held for the duration of `body`, so the
     /// projection cannot stop resolving midway. Consequently `body` must not
     /// wait on the reducer making progress — draw with it, don't await on it.
+    ///
+    /// The child store is good only inside `body`. Kept beyond it — cloned
+    /// away, or returned — its state can go missing, and reading it then
+    /// panics.
     pub fn scope_if_some<ChildState, ChildAction, R>(
         &self,
-        state: impl Fn(&State) -> Option<&ChildState> + Clone + Send + Sync + 'static,
+        state: impl Fn(&State) -> Option<&ChildState> + Send + Sync + 'static,
         action: impl Fn(ChildAction) -> Action + Send + Sync + 'static,
         body: impl FnOnce(Store<ChildState, ChildAction>) -> R,
     ) -> Option<R>
@@ -227,18 +282,13 @@ where
         let guard = self.state();
         state(&guard)?;
 
-        let (state_provider, action_sender, change_observer) = self.parts();
-        let mapped_state =
-            AnyStateProvider::new(Box::new(OptionalStateMapper::new(state_provider, state)));
-        let mapped_sender = AnyActionSender::new(Box::new(ActionMapper::new(action_sender, action)));
-
         let child = Store {
-            inner: Arc::new(StoreInner::Scoped(ScopedStore {
-                state_provider: Arc::new(mapped_state),
-                action_sender: Arc::new(mapped_sender),
-                change_observer,
-                _parent: self.inner.clone(),
-            })),
+            inner: Arc::new(ScopedIfSome {
+                parent: self.clone(),
+                to_state: state,
+                to_action: action,
+                _child: PhantomData,
+            }),
         };
 
         let result = body(child);
@@ -282,33 +332,15 @@ where
     }
 }
 
-impl<T> ActionSender for Arc<T>
+impl<State, Action> StateProvider for Store<State, Action>
 where
-    T: ActionSender + Sync,
+    Action: Send + 'static,
+    State: Send + Sync + 'static,
 {
-    type SendableAction = T::SendableAction;
-    fn send(&self, action: Self::SendableAction) {
-        self.deref().send(action);
-    }
-}
+    type State = State;
 
-impl<T> StateProvider for Arc<T>
-where
-    T: StateProvider + Sync,
-{
-    type State = T::State;
-
-    fn state(&self) -> BorrowedState<'_, Self::State> {
-        self.deref().state()
-    }
-}
-
-impl<T> ChangeObserver for Arc<T>
-where
-    T: ChangeObserver,
-{
-    fn observe(&self) -> watch::Receiver<u64> {
-        self.deref().observe()
+    fn state(&self) -> BorrowedState<'_, State> {
+        Store::state(self)
     }
 }
 
@@ -407,11 +439,16 @@ mod test {
         // Every processed action notifies (change detection no longer costs a
         // deep clone), so quitting yields a final notification and *then* the
         // channel closes. This is exactly the shape of a real event loop.
-        let mut notifications = 0;
-        while long_observe.changed().await.is_ok() {
-            notifications += 1;
-            assert!(notifications < 10, "channel never closed after quit");
-        }
+        let closed = async {
+            let mut notifications = 0;
+            while long_observe.changed().await.is_ok() {
+                notifications += 1;
+                assert!(notifications < 10, "channel never closed after quit");
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), closed)
+            .await
+            .expect("channel never closed after quit");
         Ok(())
     }
 
@@ -485,6 +522,44 @@ mod test {
         assert_eq!(counter, Some(0));
     }
 
+    /// `scope_if_some` promises the state only for as long as its closure
+    /// runs. A store smuggled out says so when the state has gone, rather
+    /// than claiming the impossible happened.
+    #[tokio::test]
+    #[should_panic(expected = "kept after the closure it was given to had returned")]
+    async fn a_store_kept_beyond_scope_if_some_panics_once_its_state_is_gone() {
+        #[derive(Debug)]
+        enum A {
+            Close,
+            Child(ChildAction),
+        }
+
+        struct F;
+        impl Reducer for F {
+            type State = Option<ChildState>;
+            type Action = A;
+            fn reduce(&self, state: &mut Option<ChildState>, action: A) -> Effect<A> {
+                match action {
+                    A::Close => *state = None,
+                    A::Child(_) => {}
+                }
+                Effect::none()
+            }
+        }
+
+        let store = Store::new(F, Some(ChildState::default()));
+        let kept = store
+            .scope_if_some(|s: &Option<ChildState>| s.as_ref(), A::Child, |child| child)
+            .expect("the state is there to begin with");
+        assert_eq!(kept.state().child_counter, 0);
+
+        let mut changes = store.observe();
+        store.send(A::Close);
+        changes.changed().await.expect("the store is running");
+
+        let _ = kept.state();
+    }
+
     /// Characterises the trade made by dropping `State: PartialEq`: the engine
     /// can no longer tell a no-op action from a real one, so it notifies for
     /// both. Observers must therefore treat a notification as "something
@@ -511,7 +586,10 @@ mod test {
         let mut changes = store.observe();
         store.send(A::Noop);
 
-        assert!(changes.changed().await.is_ok(), "no notification for a no-op action");
+        assert!(
+            changes.changed().await.is_ok(),
+            "no notification for a no-op action"
+        );
         assert_eq!(*store.state(), 0);
     }
 
@@ -541,7 +619,11 @@ mod test {
         let store = Store::new(F, Vec::new());
         store.send(A::Start);
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        assert_eq!(*store.state(), vec![1, 2, 3], "send_all must preserve order");
+        assert_eq!(
+            *store.state(),
+            vec![1, 2, 3],
+            "send_all must preserve order"
+        );
     }
 
     #[tokio::test]
@@ -588,7 +670,11 @@ mod test {
 
         // The stream is dead: no further ticks land.
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        assert_eq!(*store.state(), after_cancel, "effect kept running after cancel");
+        assert_eq!(
+            *store.state(),
+            after_cancel,
+            "effect kept running after cancel"
+        );
         assert!(after_cancel > 0, "effect never ran at all");
         Ok(())
     }

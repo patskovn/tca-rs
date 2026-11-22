@@ -100,12 +100,16 @@ mod nested {
         type State = Mid;
         type Action = MidAction;
         fn reduce(&self, state: &mut Mid, action: MidAction) -> Effect<MidAction> {
-            Scope::new(|s: &mut Mid| &mut s.leaf, case!(MidAction::Leaf), LeafFeature)
-                .or_else(|_: &mut Mid, action| match action {
-                    MidAction::Forward => Effect::send(MidAction::Leaf(LeafAction::Bump)),
-                    MidAction::Leaf(_) => unreachable!(),
-                })
-                .reduce(state, action)
+            Scope::new(
+                |s: &mut Mid| &mut s.leaf,
+                case!(MidAction::Leaf),
+                LeafFeature,
+            )
+            .or_else(|_: &mut Mid, action| match action {
+                MidAction::Forward => Effect::send(MidAction::Leaf(LeafAction::Bump)),
+                MidAction::Leaf(_) => unreachable!(),
+            })
+            .reduce(state, action)
         }
     }
 
@@ -125,12 +129,16 @@ mod nested {
         type State = Root;
         type Action = RootAction;
         fn reduce(&self, state: &mut Root, action: RootAction) -> Effect<RootAction> {
-            Scope::new(|s: &mut Root| &mut s.mid, case!(RootAction::Mid), MidFeature)
-                .or_else(|_: &mut Root, action| match action {
-                    RootAction::Forward => Effect::send(RootAction::Mid(MidAction::Forward)),
-                    RootAction::Mid(_) => unreachable!(),
-                })
-                .reduce(state, action)
+            Scope::new(
+                |s: &mut Root| &mut s.mid,
+                case!(RootAction::Mid),
+                MidFeature,
+            )
+            .or_else(|_: &mut Root, action| match action {
+                RootAction::Forward => Effect::send(RootAction::Mid(MidAction::Forward)),
+                RootAction::Mid(_) => unreachable!(),
+            })
+            .reduce(state, action)
         }
     }
 
@@ -139,7 +147,9 @@ mod nested {
         Root {
             mid: Mid {
                 leaf: Leaf::default(),
-                padding: (0..1000).map(|i| format!("message body number {i}")).collect(),
+                padding: (0..1000)
+                    .map(|i| format!("message body number {i}"))
+                    .collect(),
             },
         }
     }
@@ -209,9 +219,7 @@ mod micro {
                     *state += 1;
                     Effect::none()
                 }
-                CounterAction::FanOut(n) => {
-                    Effect::send_all((0..n).map(|_| CounterAction::Bump))
-                }
+                CounterAction::FanOut(n) => Effect::send_all((0..n).map(|_| CounterAction::Bump)),
             }
         }
     }
@@ -402,9 +410,11 @@ mod micro {
         c.bench_with_input(BenchmarkId::new("mapped_effects", size), &size, |b, &s| {
             b.to_async(&runtime).iter(|| mapped_effects(s))
         });
-        c.bench_with_input(BenchmarkId::new("cancellable_churn", size), &size, |b, &s| {
-            b.to_async(&runtime).iter(|| cancellable_churn(s))
-        });
+        c.bench_with_input(
+            BenchmarkId::new("cancellable_churn", size),
+            &size,
+            |b, &s| b.to_async(&runtime).iter(|| cancellable_churn(s)),
+        );
 
         // Composition alone: one action routed two scopes down, no store.
         c.bench_function("reduce_through_two_scopes", |b| {

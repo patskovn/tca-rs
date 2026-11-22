@@ -35,17 +35,14 @@
 //! option — an owned action cannot be handed to two reducers — and it matches
 //! how feature `match` arms are written anyway.
 
-mod action_mapper;
 mod action_sender;
 mod cancellation;
 mod case_path;
 mod change_observer;
 mod effect;
 mod engine;
-mod event_sender_holder;
 mod reducer;
 mod scope;
-mod state_mapper;
 mod state_provider;
 mod store;
 mod test_store;

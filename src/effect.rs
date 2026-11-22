@@ -1,4 +1,3 @@
-use crate::action_mapper::ActionMapper;
 use crate::action_sender::AnyActionSender;
 use crate::cancellation::{CancelId, CancelKey};
 use std::fmt::Debug;
@@ -13,8 +12,12 @@ pub struct Effect<Action: Send + 'static> {
     pub(crate) value: EffectValue<Action>,
 }
 
-pub type AsyncActionJob<Action> =
-    Box<dyn FnOnce(AnyActionSender<Action>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+/// The work behind [`Effect::run`], waiting to be given a sender.
+pub(crate) type AsyncActionJob<Action> =
+    Box<dyn FnOnce(AnyActionSender<Action>) -> AsyncAction + Send>;
+
+/// A started [`AsyncActionJob`].
+pub(crate) type AsyncAction = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 pub(crate) enum EffectValue<Action: Send + 'static> {
     None,
@@ -59,11 +62,11 @@ where
                     id,
                 },
             },
-            EffectValue::Async(a) => Effect::<MappedAction>::run(move |sender| async move {
-                let mapper = ActionMapper::new(Box::new(sender), map);
-                let sender = AnyActionSender::new(Box::new(mapper));
-                a(sender).await
-            }),
+            // The job is handed a sender that maps on the way out, and its
+            // future is passed back as it is: mapping adds nothing to poll.
+            EffectValue::Async(job) => Effect {
+                value: EffectValue::Async(Box::new(move |sender| job(sender.mapped(map)))),
+            },
         }
     }
 

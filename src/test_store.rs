@@ -1,9 +1,11 @@
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Waker};
 
 use crate::action_sender::{ActionSender, AnyActionSender};
-use crate::effect::{Effect, EffectValue};
+use crate::cancellation::{CancelKey, Tags};
+use crate::effect::{AsyncActionJob, Effect, EffectValue};
 use crate::reducer::Reducer;
 
 /// Drives a [`Reducer`] deterministically so tests can assert both the state
@@ -21,6 +23,18 @@ use crate::reducer::Reducer;
 /// Note where the `Clone + PartialEq + Debug` bounds live: on the test harness,
 /// which needs them to diff state, and not on the runtime, which used to pay
 /// for a deep clone of the whole state on every single action.
+///
+/// # Order
+///
+/// Actions are received in the order the real store reduces them. What an
+/// action sends with [`Effect::send`] comes next, ahead of anything sent
+/// beside it earlier; what async effects send comes after all of that, in the
+/// order the effects were started.
+///
+/// [`Effect::cancel`] and [`Effect::quit`] are honoured too: actions from a
+/// cancelled effect are not received, and after a quit nothing is.
+///
+/// # Async effects
 ///
 /// `TestStore` itself needs no runtime, but it polls async effects once to
 /// capture what they emit up front. If any effect under test touches a Tokio
@@ -62,7 +76,28 @@ use crate::reducer::Reducer;
 pub struct TestStore<R: Reducer> {
     reducer: R,
     state: R::State,
-    pending: VecDeque<R::Action>,
+    /// What the actions so far have set off and the store has yet to get to,
+    /// in the order it would get to it. The front is always an action.
+    ahead: VecDeque<Step<R::Action>>,
+    /// Actions sent by async effects: reduced once `ahead` has run out.
+    late: VecDeque<Sent<R::Action>>,
+    quit: bool,
+}
+
+/// An action waiting to be received.
+struct Sent<Action> {
+    action: Action,
+    /// The cancellation ids of the effect it came from.
+    tags: Option<Arc<Tags>>,
+}
+
+enum Step<Action> {
+    /// An action sent with [`Effect::send`].
+    Reduce(Sent<Action>),
+    /// What an async effect sent as soon as it was started.
+    Started(Vec<Sent<Action>>),
+    Cancel(CancelKey),
+    Quit,
 }
 
 impl<R> TestStore<R>
@@ -75,7 +110,9 @@ where
         Self {
             reducer,
             state,
-            pending: VecDeque::new(),
+            ahead: VecDeque::new(),
+            late: VecDeque::new(),
+            quit: false,
         }
     }
 
@@ -96,20 +133,19 @@ where
     #[track_caller]
     pub fn send(&mut self, action: R::Action, expect: impl FnOnce(&mut R::State)) {
         self.assert_no_pending_actions("send");
-        self.apply(action, expect);
+        self.apply(Sent { action, tags: None }, expect);
     }
 
     /// Asserts that *some* action was emitted, and the state applying it
     /// produces — without naming the action.
     ///
-    /// Useful when the action type is not `PartialEq`. Returns the action so
-    /// callers can inspect it with `matches!`.
+    /// Useful when the action type is not `PartialEq`.
     ///
     /// # Panics
     /// If no action is pending, or the resulting state differs from `expect`'s.
     #[track_caller]
     pub fn receive_next(&mut self, expect: impl FnOnce(&mut R::State)) {
-        let Some(next) = self.pending.pop_front() else {
+        let Some(next) = self.next() else {
             panic!("expected to receive an action, but no effect emitted one");
         };
         self.apply(next, expect);
@@ -124,19 +160,27 @@ where
     #[track_caller]
     pub fn skip_receive(&mut self, count: usize) {
         for i in 0..count {
-            let Some(action) = self.pending.pop_front() else {
+            let Some(next) = self.next() else {
                 panic!("asked to skip {count} action(s), but only {i} were pending");
             };
-            let mut state = self.state.clone();
-            let effect = self.reducer.reduce(&mut state, action);
-            self.state = state;
-            self.drain(effect);
+            self.reduce(next);
         }
     }
 
     /// How many emitted actions are waiting to be asserted.
+    ///
+    /// Counts what has been emitted so far. An action still to be received
+    /// can cancel an effect and so take some of these back.
     pub fn pending_len(&self) -> usize {
-        self.pending.len()
+        self.pending().count()
+    }
+
+    /// Whether a reducer has asked the store to quit.
+    ///
+    /// The real store stops there. This one drops whatever was still pending
+    /// when the quit was reached, and goes on taking actions.
+    pub fn has_quit(&self) -> bool {
+        self.quit
     }
 
     /// Applies every queued action, and anything they emit in turn, until the
@@ -148,20 +192,19 @@ where
     /// intermediate steps are the point.
     ///
     /// # Panics
-    /// If the queue has not drained after `max_steps`, which means the reducers
-    /// are emitting actions in a cycle.
+    /// If the queue has not drained after 128 actions, which means the
+    /// reducers are emitting actions in a cycle.
     #[track_caller]
     pub fn settle(&mut self) -> usize {
         const MAX_STEPS: usize = 128;
         let mut applied = 0;
-        while let Some(action) = self.pending.pop_front() {
+        while let Some(next) = self.next() {
             applied += 1;
             assert!(
                 applied <= MAX_STEPS,
                 "actions did not settle after {MAX_STEPS} steps; is there a cycle?"
             );
-            let effect = self.reducer.reduce(&mut self.state, action);
-            self.drain(effect);
+            self.reduce(next);
         }
         applied
     }
@@ -172,64 +215,138 @@ where
     /// If any emitted action has not been received.
     #[track_caller]
     pub fn finish(self) {
+        let pending: Vec<_> = self.pending().collect();
         assert!(
-            self.pending.is_empty(),
+            pending.is_empty(),
             "test finished with {} unasserted action(s): {:?}\n\
              add a `receive` for each, or `skip_receive` them explicitly",
-            self.pending.len(),
-            self.pending,
+            pending.len(),
+            pending,
         );
     }
 
     #[track_caller]
     fn assert_no_pending_actions(&self, what: &str) {
+        let pending: Vec<_> = self.pending().collect();
         assert!(
-            self.pending.is_empty(),
+            pending.is_empty(),
             "cannot {what}: {} action(s) from a previous step are still unasserted: {:?}",
-            self.pending.len(),
-            self.pending,
+            pending.len(),
+            pending,
         );
     }
 
+    /// The actions waiting to be received, in the order they would be.
+    fn pending(&self) -> impl Iterator<Item = &R::Action> {
+        let sent_now = self.ahead.iter().filter_map(|step| match step {
+            Step::Reduce(sent) => Some(sent),
+            _ => None,
+        });
+        let sent_on_starting = self.ahead.iter().flat_map(|step| match step {
+            Step::Started(sent) => sent.as_slice(),
+            _ => &[],
+        });
+        sent_now
+            .chain(&self.late)
+            .chain(sent_on_starting)
+            .map(|sent| &sent.action)
+    }
+
+    /// Takes the action the store would reduce next.
+    fn next(&mut self) -> Option<Sent<R::Action>> {
+        match self.ahead.pop_front() {
+            Some(Step::Reduce(sent)) => Some(sent),
+            Some(_) => unreachable!("`advance` leaves an action at the front"),
+            None => self.late.pop_front(),
+        }
+    }
+
     #[track_caller]
-    fn apply(&mut self, action: R::Action, expect: impl FnOnce(&mut R::State)) {
+    fn apply(&mut self, next: Sent<R::Action>, expect: impl FnOnce(&mut R::State)) {
         let mut expected = self.state.clone();
         expect(&mut expected);
 
-        let effect = self.reducer.reduce(&mut self.state, action);
+        let effect = self.reducer.reduce(&mut self.state, next.action);
 
         assert_eq!(
             self.state, expected,
             "state after reducing did not match expectation",
         );
 
-        self.drain(effect);
+        self.follow(effect, next.tags);
     }
 
-    /// Collects the actions an effect emits synchronously.
+    fn reduce(&mut self, next: Sent<R::Action>) {
+        let effect = self.reducer.reduce(&mut self.state, next.action);
+        self.follow(effect, next.tags);
+    }
+
+    /// Lines up what `effect` sets off, ahead of what was already waiting:
+    /// the store follows an action through before it turns to the next.
     ///
-    /// Async effects are executed against a recording sender, so anything they
+    /// Async effects are started against a recording sender, so anything they
     /// send before their first suspension point is captured too.
-    fn drain(&mut self, effect: Effect<R::Action>) {
-        let mut pending = vec![effect];
-        while let Some(effect) = pending.pop() {
+    fn follow(&mut self, effect: Effect<R::Action>, tags: Option<Arc<Tags>>) {
+        let mut steps = Vec::new();
+        // A stack, so merged effects are pushed backwards to come off in order.
+        let mut walk = vec![(effect, tags)];
+        while let Some((effect, tags)) = walk.pop() {
             match effect.value {
-                EffectValue::None | EffectValue::Quit | EffectValue::Cancel(_) => {}
-                EffectValue::Send(action) => self.pending.push_back(action),
-                EffectValue::Merge(effects) => pending.extend(effects),
-                EffectValue::Cancellable { inner, .. } => pending.push(*inner),
+                EffectValue::None => {}
+                EffectValue::Send(action) => steps.push(Step::Reduce(Sent { action, tags })),
+                EffectValue::Merge(effects) => walk.extend(
+                    effects
+                        .into_iter()
+                        .rev()
+                        .map(|effect| (effect, tags.clone())),
+                ),
+                EffectValue::Cancellable { inner, id } => {
+                    walk.push((*inner, Tags::with(id, tags)));
+                }
+                EffectValue::Cancel(id) => steps.push(Step::Cancel(id)),
                 EffectValue::Async(job) => {
-                    let recorder = Recorder::<R::Action>::default();
-                    let sink = recorder.clone();
-                    let sender = AnyActionSender::new(Box::new(recorder));
-                    // Poll once: everything emitted before the first real
-                    // suspension point is deterministic and worth asserting.
-                    // Anything after it is genuinely concurrent and is not.
-                    let mut future = job(sender);
-                    let waker = futures::task::noop_waker();
-                    let mut cx = std::task::Context::from_waker(&waker);
-                    let _ = std::future::Future::poll(future.as_mut(), &mut cx);
-                    self.pending.extend(sink.take());
+                    let sent = sent_on_starting(job);
+                    if !sent.is_empty() {
+                        let tagged = |action| Sent {
+                            action,
+                            tags: tags.clone(),
+                        };
+                        steps.push(Step::Started(sent.into_iter().map(tagged).collect()));
+                    }
+                }
+                EffectValue::Quit => {
+                    // Nothing merged after a quit is ever run.
+                    steps.push(Step::Quit);
+                    break;
+                }
+            }
+        }
+
+        for step in steps.into_iter().rev() {
+            self.ahead.push_front(step);
+        }
+        self.advance();
+    }
+
+    /// Deals with whatever stands before the next action to receive: effects
+    /// that were started, cancelled, or a quit.
+    fn advance(&mut self) {
+        while let Some(step) = self.ahead.pop_front() {
+            match step {
+                Step::Reduce(sent) => {
+                    self.ahead.push_front(Step::Reduce(sent));
+                    return;
+                }
+                // The store gets to these once it has nothing left to reduce.
+                Step::Started(sent) => self.late.extend(sent),
+                // Whatever the cancelled effects sent is no longer wanted.
+                Step::Cancel(id) => self
+                    .late
+                    .retain(|sent| !sent.tags.as_ref().is_some_and(|tags| tags.contains(&id))),
+                Step::Quit => {
+                    self.quit = true;
+                    self.ahead.clear();
+                    self.late.clear();
                 }
             }
         }
@@ -254,12 +371,27 @@ where
     /// if the resulting state differs from `expect`'s.
     #[track_caller]
     pub fn receive(&mut self, action: R::Action, expect: impl FnOnce(&mut R::State)) {
-        let Some(next) = self.pending.pop_front() else {
+        let Some(next) = self.next() else {
             panic!("expected to receive {action:?}, but no effect emitted an action");
         };
-        assert_eq!(next, action, "received a different action than expected");
+        assert_eq!(
+            next.action, action,
+            "received a different action than expected"
+        );
         self.apply(next, expect);
     }
+}
+
+/// Starts an async effect and returns what it sends before it first waits.
+///
+/// That much is deterministic and worth asserting. Anything after it is
+/// genuinely concurrent and is not, so the effect is dropped there.
+fn sent_on_starting<Action: Send + 'static>(job: AsyncActionJob<Action>) -> Vec<Action> {
+    let recorder = Recorder::<Action>::default();
+    let sent = recorder.clone();
+    let mut work = job(AnyActionSender::from_sender(recorder));
+    let _ = work.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    sent.take()
 }
 
 /// An [`ActionSender`] that records instead of dispatching.

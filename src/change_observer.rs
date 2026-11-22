@@ -32,3 +32,12 @@ use tokio::sync::watch;
 pub trait ChangeObserver {
     fn observe(&self) -> watch::Receiver<u64>;
 }
+
+impl<T> ChangeObserver for std::sync::Arc<T>
+where
+    T: ChangeObserver,
+{
+    fn observe(&self) -> watch::Receiver<u64> {
+        T::observe(self)
+    }
+}
