@@ -1,6 +1,6 @@
 [package]
 name = "tca-rs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 authors = ["Nikita Patskov <patskovn@gmail.com>"]
 description = "The Composable Architecture (TCA, for short) is a library for building applications in a consistent and understandable way, with composition, testing, and ergonomics in mind."

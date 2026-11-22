@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-11-22
 
 A review of the engine for what happens when things go wrong, and for what
 it costs. No public item was removed or changed, so code written against
