@@ -56,6 +56,37 @@ pub trait Reducer {
     }
 }
 
+/// A reducer can be used through a reference, a `Box` or an `Arc`.
+///
+/// This is what lets a parent keep its children and lend them to
+/// [`Scope`](crate::Scope) for each action, rather than build them anew:
+///
+/// ```rust ignore
+/// Scope::new(|s: &mut State| &mut s.child, case!(Action::Child), &self.child)
+/// ```
+macro_rules! forward_reducer {
+    ($($pointer:ty),+) => {$(
+        impl<R: Reducer + ?Sized> Reducer for $pointer {
+            type State = R::State;
+            type Action = R::Action;
+
+            fn reduce(&self, state: &mut Self::State, action: Self::Action) -> Effect<Self::Action> {
+                R::reduce(self, state, action)
+            }
+
+            fn try_reduce(
+                &self,
+                state: &mut Self::State,
+                action: Self::Action,
+            ) -> Result<Effect<Self::Action>, Self::Action> {
+                R::try_reduce(self, state, action)
+            }
+        }
+    )+};
+}
+
+forward_reducer!(&R, Box<R>, std::sync::Arc<R>);
+
 /// Composition combinators, blanket-implemented for every [`Reducer`].
 pub trait ReducerExt: Reducer + Sized {
     /// Runs `self` first; if it declines the action, hands it to `next`.
@@ -205,6 +236,32 @@ mod test {
             }
             Effect::none()
         });
+
+        let mut state = State::default();
+        reducer.reduce(&mut state, Action::A);
+        reducer.reduce(&mut state, Action::B);
+
+        assert_eq!(state, State { a: 1, b: 1 });
+    }
+
+    /// A reducer lent out reduces as itself, and still hands back what it
+    /// does not claim so the next in the chain can have it.
+    #[test]
+    fn a_borrowed_reducer_reduces_and_routes_like_the_one_it_borrows() {
+        let owned = OnlyA;
+        let shared = std::sync::Arc::new(OnlyA);
+        let boxed: Box<dyn Reducer<State = State, Action = Action>> = Box::new(OnlyA);
+
+        let reducer = (&owned)
+            .then(shared.clone())
+            .then(boxed)
+            .or_else(|state: &mut State, action| {
+                match action {
+                    Action::B => state.b += 1,
+                    Action::A => unreachable!("claimed by the first OnlyA"),
+                }
+                Effect::none()
+            });
 
         let mut state = State::default();
         reducer.reduce(&mut state, Action::A);
