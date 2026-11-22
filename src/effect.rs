@@ -116,6 +116,10 @@ where
     /// Stops the reducer engine and closes the observation stream, usually to
     /// gracefully exit the application.
     ///
+    /// The store stops where the quit stands. Among merged effects, those
+    /// before it have run and those after it never do; effects still in
+    /// flight are ended, and actions still queued are dropped.
+    ///
     /// Note that `map` preserves this verbatim, so a child feature can quit the
     /// whole application. Prefer routing exit intent to the root as a delegate
     /// action and calling `quit` there.
@@ -127,9 +131,13 @@ where
 
     /// Immediately emits the action passed in.
     ///
-    /// The store drains chains of `send` synchronously, within a single state
+    /// The store reduces it there and then, within the same hold of the state
     /// lock, so parent/child dispatch expressed this way does not round-trip
-    /// through the event queue.
+    /// through the event queue. It is followed all the way through — whatever
+    /// it sends in turn — before anything merged after it.
+    ///
+    /// A chain of sends more than 128 actions deep is taken for reducers
+    /// sending to each other in a circle, and cut.
     pub fn send(action: Action) -> Self {
         Self {
             value: EffectValue::Send(action),
@@ -142,6 +150,11 @@ where
     }
 
     /// Runs several effects concurrently.
+    ///
+    /// They are started in the order given: sends are reduced in that order,
+    /// and a [`cancel`](Effect::cancel) reaches the effects started before
+    /// it but not those after. So `merge([cancel(id), run(..).cancellable(id)])`
+    /// restarts whatever was running under `id`.
     ///
     /// Empty input produces [`Effect::none`]; a single effect is returned
     /// unwrapped.
@@ -167,6 +180,11 @@ where
     /// Tags this effect so that in-flight async work it spawns can later be
     /// aborted with [`Effect::cancel`].
     ///
+    /// The id covers everything the effect leads to: the work it starts, the
+    /// actions it sends, and the effects those start in turn. An effect can
+    /// be tagged more than once — a parent tagging what a child already
+    /// tagged — and is cancelled by any of its ids.
+    ///
     /// ```rust
     /// # use tca::Effect;
     /// #[derive(Hash, PartialEq, Eq)]
@@ -186,6 +204,12 @@ where
     }
 
     /// Aborts every in-flight effect previously tagged with this id.
+    ///
+    /// Cancelling is final: nothing a cancelled effect sent is reduced
+    /// afterwards. That goes for an action it had already queued, even if its
+    /// work had ended by then, and for anything sent later through a sender it
+    /// handed to another task or thread. A reply that arrives just as it stops
+    /// being wanted is dropped rather than reduced.
     ///
     /// Cancelling an id with nothing in flight is a no-op.
     pub fn cancel(id: impl CancelId) -> Self {

@@ -2,26 +2,38 @@ use tokio::sync::watch;
 
 /// Something that reports when the store has processed an action.
 ///
-/// The payload is a monotonically increasing generation counter. A `watch`
-/// channel coalesces updates and never lags, so an observer that falls behind
-/// simply sees the latest generation rather than an error — there is no
-/// "lagged" case to handle.
+/// The payload is the generation: how many actions sent to the store, by
+/// `send` or by an effect, it has reduced so far. A `watch` channel coalesces
+/// updates and never lags, so an observer that falls behind simply sees the
+/// latest generation rather than an error — there is no "lagged" case to
+/// handle.
+///
+/// # When observers are told
+///
+/// Once an action has been reduced along with everything it set off through
+/// [`Effect::send`](crate::Effect::send), so what an observer reads has
+/// settled: it never sees an action half followed through.
+///
+/// Every action is followed by a notification, but not always one of its own.
+/// Actions already waiting in the queue are reduced a few at a time, and the
+/// observers told after the first and after the last of them.
 ///
 /// # A notification does not promise the state changed
 ///
 /// Telling a no-op action from a real one would mean comparing states, which
 /// costs a deep clone on every action. The engine does not pay that, so it
-/// notifies once per processed action either way.
+/// notifies for both.
 ///
-/// For most inputs this is cheaper than the alternative — one notification per
-/// external action, rather than one per internal dispatch hop. But it means an
-/// action that reduces to nothing still wakes observers, so avoid sending the
-/// store input it will certainly ignore. In a terminal UI the usual culprit is
-/// mouse-motion events under `EnableMouseCapture`: filter those at the event
-/// loop rather than letting them reach the reducer.
+/// It means an action that reduces to nothing still wakes observers, so avoid
+/// sending the store input it will certainly ignore. In a terminal UI the
+/// usual culprit is mouse-motion events under `EnableMouseCapture`: filter
+/// those at the event loop rather than letting them reach the reducer.
 ///
-/// The channel closes when the store quits, which is how an event loop learns
-/// to shut down:
+/// # When the store stops
+///
+/// The channel closes when the store quits, or stops for any other reason —
+/// its last handle dropped, a reducer panicking. That is how an event loop
+/// learns to shut down:
 ///
 /// ```rust ignore
 /// let mut changes = store.observe();

@@ -53,7 +53,7 @@ async fn main() -> anyhow::Result<()> {
     // Instantiate the root store.
     let store = tca::Store::new(Feature, State::default());
 
-    // Fires whenever a reducer changes state. Closes when the store quits.
+    // Fires once the store has reduced an action. Closes when the store stops.
     let mut redraw_events = store.observe();
     let mut terminal_events = crossterm::event::EventStream::new();
 
@@ -144,8 +144,11 @@ store.scope_if_some(
 
 ## Effects
 
-`Effect::send` chains are drained synchronously inside a single state lock, so
-parent/child dispatch does not round-trip through the event queue.
+Everything an action sets off with `Effect::send` is reduced there and then,
+inside a single state lock, so parent/child dispatch does not round-trip
+through the event queue. What an action sends is followed all the way through
+before the next thing sent beside it, and observers are told once, when the
+state has settled.
 
 ```rust
 Effect::none()
@@ -168,6 +171,28 @@ Effect::run(|send| async move { /* stream tokens */ }).cancellable(StreamId(id))
 // abort it — e.g. when the user navigates away
 Effect::cancel(StreamId(id))
 ```
+
+Cancelling is final. The effect's task is aborted, and nothing it sent is
+reduced afterwards: not an action it had already queued, and not one sent later
+by a task or thread it handed its sender to. A reply that arrives just as it
+stops being wanted is dropped, so it cannot write into whatever replaced it.
+
+An effect can carry more than one id — a parent may tag what a child already
+tagged — and answers to each. An id also covers what its effect leads to:
+actions it sends, and the effects those start.
+
+## When the store stops
+
+A store stops when a reducer returns `Effect::quit()`, when its last handle is
+dropped, or if a reducer panics. Whichever it is, the same things happen: its
+effects are ended, `observe()` closes so an event loop falls out of its
+`while changes.changed().await.is_ok()`, and actions sent afterwards are
+dropped rather than queued.
+
+A panic inside an effect is logged and ends that effect only.
+
+A reducer that sends to itself in a circle does not hang the store: the chain
+is cut after 128 actions and logged.
 
 ## Testing
 
@@ -196,3 +221,22 @@ fn increments_then_doubles() {
 
 Note where the `Clone + PartialEq + Debug` bounds live: on the test harness,
 which needs them to diff state — not on the runtime.
+
+Actions are received in the order the real store reduces them, cancelled
+effects are not heard from, and `has_quit()` says whether a reducer asked to
+quit. `tests/parity.rs` runs the store and the test store over the same
+scenarios and requires the same order from both.
+
+## What it costs
+
+`cargo bench` measures it. On an M-series laptop, an action costs about 35 ns
+when others are queued behind it, and about 190 ns from `send` to the observer
+being woken when it is on its own. Reading state, cloning a store and routing
+an action through a `Scope` are a few nanoseconds each; deriving a scoped store
+is one allocation.
+
+The store runs on a task of its own. On a multi-threaded runtime that puts it
+on another thread from the caller, and each action then costs two thread
+wake-ups — about 8 µs — which dwarfs everything above. It is still nothing
+at the rate a person presses keys; if it matters, a current-thread runtime
+avoids it.
