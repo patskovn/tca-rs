@@ -1,0 +1,14 @@
+# A crate of its own, so that building or testing tca-rs does not build GPUI.
+# Run it from this directory: `cargo run`.
+[package]
+name = "tca-gpui-example"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+tca = { package = "tca-rs", path = "../.." }

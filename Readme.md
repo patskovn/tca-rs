@@ -279,20 +279,59 @@ Reducers use a `Tracked<T>` as they would the `T`: it dereferences to it.
 
 ## In a GUI
 
-A GUI's main thread belongs to its UI framework, not to Tokio. `Store::new_on`
-starts the store on a runtime from anywhere:
+A GUI's main thread belongs to its UI framework, not to Tokio. There are two
+ways to give the store somewhere to run.
+
+**On the framework's own executor.** `Store::new_with_executor` takes anything
+that can be handed a task to run, and needs no Tokio runtime at all. A closure
+will do, and a type of your own can put the store's loop in one place and its
+effects in another. With GPUI, that is reducers on the main thread, beside the
+views, and effects on the background pool:
+
+```rust
+struct Gpui {
+    main: gpui::SendForegroundExecutor,
+    background: gpui::BackgroundExecutor,
+}
+
+impl tca::Executor for Gpui {
+    fn spawn(&self, task: tca::Task) {
+        self.background.spawn(task).detach();
+    }
+    fn spawn_loop(&self, task: tca::Task) {
+        self.main.spawn(task).detach();
+    }
+}
+
+let store = tca::Store::new_with_executor(
+    Gpui {
+        main: cx.foreground_executor().to_send(),
+        background: cx.background_executor().clone(),
+    },
+    Feature::new(dependencies),
+    State::default(),
+);
+```
+
+`examples/gpui` is this, run against GPUI 0.3: it checks where the reducer
+and the effects ran, and that a cancelled effect stays cancelled. An effect
+there is polled by the framework, so it waits on what the framework offers,
+its timers and its HTTP client, not on Tokio's.
+
+**On a Tokio runtime beside it.** If the effects are written against Tokio,
+with `reqwest` or `tokio::time`, keep a runtime for them. `Store::new_on`
+starts the store on one from anywhere:
 
 ```rust
 let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
 let store = tca::Store::new_on(runtime.handle(), Feature::new(dependencies), State::default());
 ```
 
-The store's loop and its effects run on the runtime; `send`, `state` and
-`scope` work from any thread. What `observe` and `observe_map` return are
-Tokio `watch` receivers, which any executor can wait on, the UI framework's
-included. So a view holds a receiver for the part of the state it draws,
-waits on it in a task of the framework's, and asks to be redrawn when it
-changes.
+Either way `send`, `state` and `scope` work from any thread. What `observe`
+and `observe_map` return are Tokio `watch` receivers, which any executor can
+wait on, the UI framework's included. So a view holds a receiver for the part
+of the state it draws, waits on it in a task of the framework's, and asks to
+be redrawn when it changes.
 
 Two things to keep in mind there. `state()` holds a read lock: copy out what a
 frame needs and let it go, rather than holding it while drawing. And what

@@ -12,6 +12,8 @@
 //! * [`Store`] owns the state and runs the loop; [`Store::scope`] derives
 //!   child stores for subviews, and [`Store::observe_map`] tells a view when
 //!   its part of the state has changed.
+//! * [`Executor`] is where the loop and the effects run when that is not
+//!   Tokio: [`Store::new_with_executor`].
 //! * [`Scope`], [`ForEach`] and [`ReducerExt`] compose reducers.
 //! * [`TestStore`] drives a reducer synchronously with exhaustive assertions.
 //!
@@ -42,6 +44,7 @@ mod case_path;
 mod change_observer;
 mod effect;
 mod engine;
+mod executor;
 mod for_each;
 mod reducer;
 mod scope;
@@ -55,6 +58,7 @@ pub use cancellation::CancelId;
 pub use case_path::CasePath;
 pub use change_observer::ChangeObserver;
 pub use effect::Effect;
+pub use executor::{Executor, Task};
 pub use for_each::{ForEach, ForEachWithDelegate};
 pub use reducer::{Combine, Reducer, ReducerExt, ReducerFn, reducer_fn};
 pub use scope::{Scope, ScopeWithDelegate};

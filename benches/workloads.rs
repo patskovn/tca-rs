@@ -520,11 +520,83 @@ mod routing {
     }
 }
 
+// ---- an executor of the application's ----
+
+/// The same work with the store on Tokio by the front door, and on Tokio
+/// handed over as if it were someone else's executor. The runtime is the
+/// same one thread either way, so the difference is what the store adds to
+/// run where it cannot ask for a task to be ended.
+mod executors {
+    use super::*;
+    use effects::{Action, Feature, State};
+
+    type MakeStore = fn() -> Store<State, Action>;
+
+    fn on_tokio() -> Store<State, Action> {
+        Store::new(Feature, State::default())
+    }
+
+    fn on_an_executor() -> Store<State, Action> {
+        Store::new_with_executor(
+            |task: tca::Task| drop(tokio::spawn(task)),
+            Feature,
+            State::default(),
+        )
+    }
+
+    async fn burst(store: Store<State, Action>, size: usize) {
+        for _ in 0..size {
+            store.send(Action::Answered);
+        }
+        until(&store, |s| s.answered == size).await;
+    }
+
+    async fn one_at_a_time(store: Store<State, Action>, size: usize) {
+        let mut changes = store.observe();
+        for _ in 0..size {
+            store.send(Action::Answered);
+            changes.changed().await.unwrap();
+        }
+    }
+
+    async fn requests(store: Store<State, Action>, size: usize, action: fn(usize) -> Action) {
+        for id in 0..size {
+            store.send(action(id));
+        }
+        until(&store, |s| s.answered == size).await;
+    }
+
+    pub fn register(c: &mut Criterion) {
+        let runtime = current_thread();
+        let mut group = c.benchmark_group("executors");
+        let size = 1000usize;
+        let stores: [(&str, MakeStore); 2] = [("tokio", on_tokio), ("other", on_an_executor)];
+        for (name, store) in stores {
+            group.bench_function(format!("burst/{name}/1000"), |b| {
+                b.to_async(&runtime).iter(|| burst(store(), size))
+            });
+            group.bench_function(format!("one_at_a_time/{name}/1000"), |b| {
+                b.to_async(&runtime).iter(|| one_at_a_time(store(), size))
+            });
+            group.bench_function(format!("requests/{name}/1000"), |b| {
+                b.to_async(&runtime)
+                    .iter(|| requests(store(), size, Action::Request))
+            });
+            group.bench_function(format!("cancellable_requests/{name}/1000"), |b| {
+                b.to_async(&runtime)
+                    .iter(|| requests(store(), size, Action::CancellableRequest))
+            });
+        }
+        group.finish();
+    }
+}
+
 criterion_group!(
     workloads,
     views::register,
     bursts::register,
     effects::register,
-    routing::register
+    routing::register,
+    executors::register
 );
 criterion_main!(workloads);

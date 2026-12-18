@@ -27,6 +27,14 @@ Some behaviour did change, listed under "Behaviour to know about".
   and `case!(Action::Moved { from, to })` are paths to a tuple of the fields.
 - **`Store::new_on`**: starts a store on a runtime from outside it, for an
   application whose main thread is not Tokio's.
+- **`Store::new_with_executor` and `Executor`**: runs a store on an executor
+  that is not Tokio's, with no Tokio runtime anywhere. An executor is
+  anything that can be handed a task: a closure, or a type that sends the
+  store's loop one way (`spawn_loop`) and its effects another (`spawn`), as a
+  GUI wants, with reducers on the main thread and effects on a pool.
+  Cancelling, quitting, dropping the last handle and a reducer's panic do
+  there what they do on Tokio; the store ends its own tasks rather than
+  asking the executor to. `examples/gpui` runs a store on GPUI 0.3 this way.
 - `tests/allocations.rs` counts what the store allocates on each path and
   fails if a path starts allocating more. `benches/workloads.rs` measures the
   store as something grows: views watching, effects in flight, the rate one
@@ -142,6 +150,11 @@ Where the gains came from:
   and sent, where `observe` sends a number. It pays from the second view on.
 - A thousand actions on a multi-threaded runtime, each waited for, still
   cost two thread wake-ups apiece: about 5 ms, as in 0.3.0.
+- On an executor of your own an effect is two allocations more than on
+  Tokio, five where Tokio has three: the switch that ends it, and the box
+  that holds the two together, about 10 ns (128 µs against 119 µs for a
+  thousand round trips on the same runtime). Tokio ends a task itself;
+  another executor is not asked to. Actions cost the same on both.
 - An effect started by an action that a cancellable effect sent can now be
   cancelled, and costs what a cancellable effect does: about 50 ns more than
   it did, for its token and its place under the id (283 ns to 333 ns for a

@@ -397,8 +397,27 @@ fn requests() -> impl Reducer<State = Requests, Action = Request> + Send + Sync 
 
 /// What one round of `action` allocates, averaged over many.
 fn per_effect(action: fn() -> Request, answered: bool) -> f64 {
+    per_effect_on(Runs::OnTokio, action, answered)
+}
+
+enum Runs {
+    OnTokio,
+    /// On an executor of the application's. It is Tokio here too, so that
+    /// what is counted is what the store adds, not what another executor
+    /// allocates for itself.
+    OnAnExecutor,
+}
+
+fn per_effect_on(runs: Runs, action: fn() -> Request, answered: bool) -> f64 {
     on_this_thread(async {
-        let store = Store::new(requests(), Requests::default());
+        let store = match runs {
+            Runs::OnTokio => Store::new(requests(), Requests::default()),
+            Runs::OnAnExecutor => Store::new_with_executor(
+                |task: tca::Task| drop(tokio::spawn(task)),
+                requests(),
+                Requests::default(),
+            ),
+        };
         let mut changes = store.observe();
 
         let mut sent = 0;
@@ -438,6 +457,43 @@ fn an_effect_allocates_its_future_its_task_and_its_sender() {
 fn a_cancellable_effect_allocates_three_more_for_its_tag() {
     let each = per_effect(|| Request::StartCancellable, true);
     assert!(each <= 6.2, "{each} allocations for each effect");
+}
+
+/// On an executor that is not asked to end tasks, each effect carries the
+/// means of ending it: a switch, and the box that holds the two together.
+/// Two more, five in all.
+#[test]
+fn an_effect_on_another_executor_allocates_two_more_to_be_ended_by() {
+    let each = per_effect_on(Runs::OnAnExecutor, || Request::Start, true);
+    assert!(each <= 5.2, "{each} allocations for each effect");
+}
+
+#[test]
+fn a_cancellable_effect_on_another_executor_allocates_the_same_two_more() {
+    let each = per_effect_on(Runs::OnAnExecutor, || Request::StartCancellable, true);
+    assert!(each <= 8.2, "{each} allocations for each effect");
+}
+
+/// The loop is one task whatever it runs on: an action still allocates
+/// nothing.
+#[test]
+fn an_action_on_another_executor_allocates_nothing() {
+    on_this_thread(async {
+        let store =
+            Store::new_with_executor(|task: tca::Task| drop(tokio::spawn(task)), counter(), 0);
+        let mut changes = store.observe();
+
+        let allocated = allocated_by(ROUNDS, async || {
+            store.send(0);
+            changes.changed().await.unwrap();
+        })
+        .await;
+
+        assert!(
+            allocated <= QUEUE_BLOCKS,
+            "{allocated} for {ROUNDS} actions"
+        );
+    });
 }
 
 /// A search restarted on each keystroke: the cancel has an id of its own,

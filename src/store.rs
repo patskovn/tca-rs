@@ -3,11 +3,11 @@ use std::sync::Arc;
 
 use tokio::runtime::Handle;
 use tokio::sync::watch;
-use tokio::task::AbortHandle;
 
 use crate::action_sender::ActionSender;
 use crate::change_observer::ChangeObserver;
-use crate::engine::{Check, Engine, Watch};
+use crate::engine::{Check, Engine, On, Watch};
+use crate::executor::Executor;
 use crate::reducer::Reducer;
 use crate::state_provider::{BorrowedState, StateProvider};
 
@@ -95,7 +95,7 @@ where
 /// what kept the engine running, watching a scoped store once would keep it
 /// running for ever.
 struct Running {
-    run_loop: AbortHandle,
+    run_loop: crate::executor::Handle,
 }
 
 impl Drop for Running {
@@ -309,7 +309,8 @@ where
     ///
     /// Must be called from within a Tokio runtime: the reducer loop is spawned
     /// immediately. Where there is none to be within, as on the main thread of
-    /// a GUI, use [`new_on`](Store::new_on).
+    /// a GUI, use [`new_on`](Store::new_on); to do without Tokio altogether,
+    /// [`new_with_executor`](Store::new_with_executor).
     ///
     /// # Panics
     ///
@@ -346,7 +347,54 @@ where
     where
         R: Reducer<State = State, Action = Action> + Send + Sync + 'static,
     {
-        let (engine, run_loop) = Engine::start(runtime, reducer, state);
+        let (engine, run_loop) = Engine::start(On::Tokio(runtime), reducer, state);
+        Self {
+            inner: Arc::new(Root { engine }),
+            running: Arc::new(Running { run_loop }),
+        }
+    }
+
+    /// Creates a root store driven by `reducer`, running on `executor`
+    /// rather than on Tokio.
+    ///
+    /// For an application that already has an executor and would rather not
+    /// start a second runtime beside it: a UI framework's, or any thread
+    /// pool. The store's loop and every effect it starts are handed to
+    /// `executor`, and no Tokio runtime is needed anywhere. A closure that
+    /// takes a [`Task`](crate::Task) will do:
+    ///
+    /// ```rust
+    /// # use tca::{Effect, Store, reducer_fn};
+    /// // A thread for every task: an executor, if not a good one.
+    /// let executor = |task: tca::Task| {
+    ///     std::thread::spawn(move || futures::executor::block_on(task));
+    /// };
+    /// let store = Store::new_with_executor(
+    ///     executor,
+    ///     reducer_fn(|count: &mut u32, by: u32| {
+    ///         *count += by;
+    ///         Effect::none()
+    ///     }),
+    ///     0,
+    /// );
+    /// store.send(1);
+    /// ```
+    ///
+    /// Everything else is as on Tokio: `send`, `state`, `scope` and the
+    /// observers work from any thread, effects are cancelled by their ids,
+    /// and the store stops in the same three ways. See [`Executor`] for what
+    /// is asked of the executor.
+    ///
+    /// What does change is what an effect may wait on. Its future is polled
+    /// by `executor`, so Tokio's timers, sockets and anything built on them
+    /// are not there for it; it has what the executor offers instead.
+    /// Channels, and whatever else is woken by another thread, work on any
+    /// executor.
+    pub fn new_with_executor<R>(executor: impl Executor, reducer: R, state: State) -> Self
+    where
+        R: Reducer<State = State, Action = Action> + Send + Sync + 'static,
+    {
+        let (engine, run_loop) = Engine::start(On::Executor(Arc::new(executor)), reducer, state);
         Self {
             inner: Arc::new(Root { engine }),
             running: Arc::new(Running { run_loop }),

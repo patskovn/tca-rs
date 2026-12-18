@@ -5,7 +5,7 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
-use tokio::task::AbortHandle;
+use crate::executor::Handle;
 
 /// Anything usable as an effect cancellation identifier.
 ///
@@ -210,7 +210,7 @@ impl Token {
 struct Known {
     order: u64,
     token: Weak<Token>,
-    abort: AbortHandle,
+    abort: Handle,
 }
 
 /// The effects known under one id, in the order they were started.
@@ -297,7 +297,7 @@ impl Registry {
     }
 
     /// Records a started effect under each of its ids.
-    pub(crate) fn register(&mut self, token: &Arc<Token>, abort: &AbortHandle) {
+    pub(crate) fn register(&mut self, token: &Arc<Token>, abort: &Handle) {
         if self.started >= self.sweep_at {
             self.sweep();
         }
@@ -475,11 +475,11 @@ mod test {
     }
 
     /// A task that never ends.
-    fn task() -> AbortHandle {
-        tokio::spawn(std::future::pending::<()>()).abort_handle()
+    fn task() -> Handle {
+        Handle::Tokio(tokio::spawn(std::future::pending::<()>()).abort_handle())
     }
 
-    async fn is_aborted(task: &AbortHandle) -> bool {
+    async fn is_aborted(task: &Handle) -> bool {
         for _ in 0..100 {
             if task.is_finished() {
                 return true;

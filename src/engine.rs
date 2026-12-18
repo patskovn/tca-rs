@@ -10,13 +10,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
-use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::action_sender::{ActionSender, AnyActionSender};
 use crate::cancellation::{CancelKey, Registry, Tags, Token};
 use crate::effect::{AsyncAction, AsyncActionJob, Effect, EffectValue};
+use crate::executor::{Executor, Handle, Spawner, Started, said, spawn_loop};
 use crate::reducer::Reducer;
 use crate::state_provider::BorrowedState;
 
@@ -72,8 +71,8 @@ where
     Action: Send + 'static,
     State: Send + Sync + 'static,
 {
-    /// Starts the loop on `runtime`. The handle aborts it.
-    pub(crate) fn start<R>(runtime: &Handle, reducer: R, state: State) -> (Arc<Self>, AbortHandle)
+    /// Starts the loop where `on` says. The handle ends it.
+    pub(crate) fn start<R>(on: On<'_>, reducer: R, state: State) -> (Arc<Self>, Handle)
     where
         R: Reducer<State = State, Action = Action> + Send + Sync + 'static,
     {
@@ -88,11 +87,26 @@ where
             refusal_logged: AtomicBool::new(false),
             watchers: Watchers::default(),
         });
-        let run_loop = runtime
-            .spawn(run(CloseOnStop(engine.clone()), queued, changed))
-            .abort_handle();
+        let close = CloseOnStop(engine.clone());
+        let run_loop = match on {
+            On::Tokio(runtime) => Handle::Tokio(
+                runtime
+                    .spawn(run(close, queued, changed, Spawner::Tokio))
+                    .abort_handle(),
+            ),
+            On::Executor(executor) => {
+                let effects = Spawner::Other(executor.clone());
+                spawn_loop(&*executor, Box::pin(run(close, queued, changed, effects)))
+            }
+        };
         (engine, run_loop)
     }
+}
+
+/// Where a store's loop and its effects are to run.
+pub(crate) enum On<'a> {
+    Tokio(&'a tokio::runtime::Handle),
+    Executor(Arc<dyn Executor>),
 }
 
 impl<State, Action: Send + 'static> Engine<State, Action> {
@@ -280,6 +294,7 @@ impl<Action: Send + 'static> Pass<Action> {
     fn finish(
         &mut self,
         queue: &mpsc::UnboundedSender<Queued<Action>>,
+        spawner: &Spawner,
         effects: &mut InFlight,
         registry: &mut Registry,
     ) -> ControlFlow<()> {
@@ -291,12 +306,12 @@ impl<Action: Send + 'static> Pass<Action> {
                         queue: queue.clone(),
                         from: token.clone(),
                     });
-                    let running = tokio::spawn(Running {
+                    let running = spawner.spawn(Running {
                         work: job(sender),
                         token: token.clone(),
                     });
                     if let Some(token) = &token {
-                        registry.register(token, &running.abort_handle());
+                        registry.register(token, &running.handle());
                     }
                     effects.add(running);
                 }
@@ -459,12 +474,12 @@ impl<State, Action: Send + 'static> Drop for CloseOnStop<State, Action> {
 /// turn of the loop had to poll.
 #[derive(Default)]
 pub(crate) struct InFlight {
-    effects: Vec<JoinHandle<()>>,
+    effects: Vec<Started>,
     sweep_at: usize,
 }
 
 impl InFlight {
-    fn add(&mut self, effect: JoinHandle<()>) {
+    fn add(&mut self, effect: Started) {
         if self.effects.len() >= self.sweep_at {
             self.effects.retain(|effect| !effect.is_finished());
             self.sweep_at = (self.effects.len() * 2).max(64);
@@ -486,6 +501,7 @@ async fn run<State, Action>(
     close: CloseOnStop<State, Action>,
     mut queued: mpsc::UnboundedReceiver<Queued<Action>>,
     changed: watch::Sender<u64>,
+    spawner: Spawner,
 ) where
     Action: Send + 'static,
     State: Send + Sync + 'static,
@@ -527,7 +543,7 @@ async fn run<State, Action>(
                     engine.tell(&changed, generation, &mut watching);
                 }
                 if pass
-                    .finish(&engine.queue, &mut effects, &mut registry)
+                    .finish(&engine.queue, &spawner, &mut effects, &mut registry)
                     .is_break()
                 {
                     quit = true;
@@ -561,7 +577,7 @@ async fn run<State, Action>(
         if out_of_time {
             // More may be waiting. Reading the queue with `try_recv` spends
             // none of the task's budget, so make way here.
-            tokio::task::yield_now().await;
+            spawner.make_way().await;
         }
     }
 }
@@ -621,12 +637,7 @@ impl Future for Running {
                 Poll::Ready(())
             }
             Err(panic) => {
-                let said = panic
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("a panic that was not a string");
-                log::error!("effect panicked: {said}");
+                log::error!("effect panicked: {}", said(&*panic));
                 self.token = None;
                 Poll::Ready(())
             }
@@ -883,7 +894,7 @@ mod test {
     async fn effects_that_have_ended_do_not_pile_up() {
         let mut effects = InFlight::default();
         for _ in 0..10_000 {
-            effects.add(tokio::spawn(async {}));
+            effects.add(Spawner::Tokio.spawn(Box::pin(async {})));
             tokio::task::yield_now().await;
         }
         assert!(effects.effects.len() <= 128, "{}", effects.effects.len());
@@ -894,10 +905,10 @@ mod test {
         let mut effects = InFlight::default();
         let running: Vec<_> = (0..500)
             .map(|_| {
-                let effect = tokio::spawn(std::future::pending::<()>());
-                let abort = effect.abort_handle();
+                let effect = Spawner::Tokio.spawn(std::future::pending::<()>());
+                let handle = effect.handle();
                 effects.add(effect);
-                abort
+                handle
             })
             .collect();
         assert_eq!(effects.effects.len(), 500);
@@ -906,6 +917,6 @@ mod test {
         for _ in 0..100 {
             tokio::task::yield_now().await;
         }
-        assert!(running.iter().all(AbortHandle::is_finished));
+        assert!(running.iter().all(Handle::is_finished));
     }
 }
