@@ -32,6 +32,17 @@ Some behaviour did change, listed under "Behaviour to know about".
   store as something grows: views watching, effects in flight, the rate one
   effect sends at, the runtime it is on.
 
+### Fixed
+
+- **An id did not cover what its effect's actions started.** `cancellable`
+  is documented to cover everything an effect leads to: its work, the
+  actions it sends, and the effects those start in turn. `TestStore` did
+  that. The store stopped at the actions: an effect started by an action
+  that a cancellable effect had sent from its task ran under no id, so
+  cancelling the id left it running, and a test could pass on something the
+  application never did. The store now starts it under the ids of the effect
+  that sent the action. See "Behaviour to know about".
+
 ### Faster
 
 | Benchmark | Before | After | |
@@ -93,6 +104,13 @@ Where the gains came from:
 
 ### Behaviour to know about
 
+- **Cancelling reaches further.** With the fix above, cancelling an id also
+  ends the effects started by actions the cancelled effect sent. A search
+  under an id whose results start a save now takes the save with it when the
+  search is cancelled. Work that has to outlive the id should be started by
+  an action that does not come from the effect, or the cancel should be
+  narrower. Effects that are not cancellable, and the actions you send
+  yourself, are as they were.
 - **Notifications under load.** An action on its own is told of at once, as
   before. A run of them used to be told of twice in every sixteen; it is now
   told of at the first and at the end of each turn, and a turn lasts up to
@@ -124,6 +142,11 @@ Where the gains came from:
   and sent, where `observe` sends a number. It pays from the second view on.
 - A thousand actions on a multi-threaded runtime, each waited for, still
   cost two thread wake-ups apiece: about 5 ms, as in 0.3.0.
+- An effect started by an action that a cancellable effect sent can now be
+  cancelled, and costs what a cancellable effect does: about 50 ns more than
+  it did, for its token and its place under the id (283 ns to 333 ns for a
+  cancellable request whose reply starts another). Nothing else on the
+  effect paths moved with that fix.
 
 ## 0.3.0 — 2026-11-22
 

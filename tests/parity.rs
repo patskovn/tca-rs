@@ -21,6 +21,9 @@ enum Action {
     CancelledByWhatFollows,
     CancelledByOuterId,
     CancelledWhileQueued,
+    ReplyStartsMore,
+    ReplyCancelsWhatItStarts,
+    ReplyStartsWhatIsCancelledLater,
     QuitMidway,
 
     // What they lead to.
@@ -29,6 +32,7 @@ enum Action {
     Second,
     FromEffect,
     FromLaterEffect,
+    Reply,
     Stop,
     StopOuter,
     Saved,
@@ -86,6 +90,19 @@ impl Reducer for Feature {
             // Both effects get to send before either action is reduced: the
             // second is cancelled with its action already in the queue.
             (_, CancelledWhileQueued) => Effect::merge([says(Stop), says(Never).cancellable(Id)]),
+
+            // An id covers what its effect leads to: the effects started by
+            // the actions it sends are under it as well.
+            (_, ReplyStartsMore) => says(Reply).cancellable(Id),
+            (ReplyStartsMore, Reply) => says(FromEffect),
+
+            (_, ReplyCancelsWhatItStarts) => says(Reply).cancellable(Id),
+            (ReplyCancelsWhatItStarts, Reply) => Effect::merge([says(Never), Effect::cancel(Id)]),
+
+            (_, ReplyStartsWhatIsCancelledLater) => says(Reply).cancellable(Id),
+            (ReplyStartsWhatIsCancelledLater, Reply) => {
+                Effect::merge([says(Never), Effect::send(Stop)])
+            }
 
             (_, QuitMidway) => Effect::merge([
                 Effect::send(Saved),
@@ -194,6 +211,32 @@ async fn an_effect_cancelled_by_its_outer_id_is_never_heard() {
 async fn an_action_queued_by_an_effect_since_cancelled_is_dropped() {
     use Action::*;
     both_reduce(CancelledWhileQueued, &[CancelledWhileQueued, Stop]).await;
+}
+
+/// What a cancellable effect's action starts is heard like anything else,
+/// for as long as no one cancels the id.
+#[tokio::test]
+async fn what_a_cancellable_effects_action_starts_is_heard() {
+    use Action::*;
+    both_reduce(ReplyStartsMore, &[ReplyStartsMore, Reply, FromEffect]).await;
+}
+
+/// The id of a cancellable effect covers what its actions start in turn: an
+/// effect started by the reply is cancelled with the request.
+#[tokio::test]
+async fn what_a_cancellable_effects_action_starts_is_under_its_id() {
+    use Action::*;
+    both_reduce(ReplyCancelsWhatItStarts, &[ReplyCancelsWhatItStarts, Reply]).await;
+}
+
+#[tokio::test]
+async fn what_a_cancellable_effects_action_starts_is_cancelled_by_a_later_action() {
+    use Action::*;
+    both_reduce(
+        ReplyStartsWhatIsCancelledLater,
+        &[ReplyStartsWhatIsCancelledLater, Reply, Stop],
+    )
+    .await;
 }
 
 /// A quit stops everything where it stands: what was sent before it is

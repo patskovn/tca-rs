@@ -143,7 +143,12 @@ impl<State, Action: Send + 'static> Engine<State, Action> {
     /// Reduces `action` and everything it synchronously sends, depth first,
     /// under one hold of the state lock. What must wait for the lock to be
     /// released is left in `pass.after`, in order.
-    fn reduce(&self, action: Action, pass: &mut Pass<Action>) {
+    ///
+    /// `under` is what the effect that sent the action could be cancelled
+    /// by. An id covers everything its effect leads to, so whatever this
+    /// action starts is started under the same ids. They are only cloned if
+    /// it does start something.
+    fn reduce(&self, action: Action, under: Option<&Arc<Tags>>, pass: &mut Pass<Action>) {
         let mut state = self.state.write();
         let mut effect = self.reducer.reduce(&mut state, action);
 
@@ -156,14 +161,14 @@ impl<State, Action: Send + 'static> Engine<State, Action> {
                 pass.walk.push(Walk {
                     effect,
                     depth,
-                    tags: None,
+                    tags: under.cloned(),
                 });
                 break;
             }
             match effect.value {
                 EffectValue::None => return,
                 EffectValue::Async(job) => {
-                    pass.after.push(After::Start(job, None));
+                    pass.after.push(After::Start(job, under.cloned()));
                     return;
                 }
                 EffectValue::Send(next) => {
@@ -177,7 +182,7 @@ impl<State, Action: Send + 'static> Engine<State, Action> {
                     pass.walk.push(Walk {
                         effect: Effect::of(other),
                         depth,
-                        tags: None,
+                        tags: under.cloned(),
                     });
                     break;
                 }
@@ -507,8 +512,14 @@ async fn run<State, Action>(
         let mut quit = false;
         let mut next = Some(first);
         while let Some(Queued { action, from }) = next.take() {
-            if registry.admits(from) {
-                engine.reduce(action, &mut pass);
+            // Asked here, off the queue, because an effect can be cancelled
+            // with its actions already queued behind the one that cancels
+            // it. Those are no longer wanted.
+            if !from.as_ref().is_some_and(|effect| effect.is_cancelled()) {
+                engine.reduce(action, from.as_ref().map(|effect| effect.tags()), &mut pass);
+                if let Some(effect) = from {
+                    registry.release(effect);
+                }
                 generation += 1;
                 // Observers hear of the first change at once, so they can
                 // be on their way while the rest are reduced.

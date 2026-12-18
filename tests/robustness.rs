@@ -537,6 +537,118 @@ async fn an_ended_effect_is_cancelled_with_its_reply_still_queued() {
     }
 }
 
+/// An id covers everything its effect leads to. A search under an id sends
+/// its results; the results start a slower piece of work, tagged with
+/// nothing; leaving cancels the search, and that work with it.
+#[tokio::test]
+async fn cancelling_an_effect_cancels_what_its_actions_started() {
+    #[derive(Hash, PartialEq, Eq)]
+    struct Search;
+
+    #[derive(Debug)]
+    enum Action {
+        Search,
+        Results,
+        Leave,
+        Enriched,
+        /// Sent from outside, and starts the same work under no id.
+        Refresh,
+    }
+
+    #[derive(Default)]
+    struct State {
+        results: u32,
+        left: bool,
+        enriched: u32,
+    }
+
+    struct Feature {
+        /// Held by the work for as long as it is alive.
+        working: mpsc::UnboundedSender<()>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl Feature {
+        fn enrich(&self) -> Effect<Action> {
+            let working = self.working.clone();
+            let release = self.release.clone();
+            Effect::run(|send| async move {
+                let _working = working;
+                release.notified().await;
+                send.send(Action::Enriched);
+            })
+        }
+    }
+
+    impl Reducer for Feature {
+        type State = State;
+        type Action = Action;
+        fn reduce(&self, state: &mut State, action: Action) -> Effect<Action> {
+            match action {
+                Action::Search => Effect::run(|send| async move { send.send(Action::Results) })
+                    .cancellable(Search),
+                Action::Results => {
+                    state.results += 1;
+                    self.enrich()
+                }
+                Action::Refresh => self.enrich(),
+                Action::Leave => {
+                    state.left = true;
+                    Effect::cancel(Search)
+                }
+                Action::Enriched => {
+                    state.enriched += 1;
+                    Effect::none()
+                }
+            }
+        }
+    }
+
+    let (working, mut stopped) = mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let store = Store::new(
+        Feature {
+            working,
+            release: release.clone(),
+        },
+        State::default(),
+    );
+
+    // One piece of work started by the search's results, one by an action
+    // of our own.
+    store.send(Action::Search);
+    assert!(settles(&store, |s| s.results == 1).await);
+    store.send(Action::Refresh);
+    store.send(Action::Leave);
+    assert!(settles(&store, |s| s.left).await);
+
+    // The first was aborted where it waited: only the reducer's own sender
+    // and the second's are left, so the channel stays open and empty.
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    release.notify_waiters();
+    assert!(
+        settles(&store, |s| s.enriched >= 1).await,
+        "work started under no id was cancelled too"
+    );
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        store.state().enriched,
+        1,
+        "work started by a cancelled effect's action outlived it"
+    );
+    drop(store);
+    assert!(
+        tokio::time::timeout(PATIENCE, stopped.recv())
+            .await
+            .is_ok_and(|ended| ended.is_none()),
+        "something was still held after the store was dropped"
+    );
+}
+
 mod nested {
     use super::*;
     use tca::{Scope, case};

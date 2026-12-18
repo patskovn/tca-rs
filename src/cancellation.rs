@@ -175,6 +175,9 @@ impl std::fmt::Debug for Tags {
 /// an action it has already queued, nor one sent later by something it handed
 /// its sender to. Those are recognised by their token and dropped.
 ///
+/// It is also where an action finds the ids it was sent under, so that what
+/// it starts in turn is started under them too.
+///
 /// The token lives for as long as something may still come from the effect:
 /// its work holds it while it runs, each of its senders holds it, and so does
 /// each of its actions in the queue.
@@ -193,6 +196,12 @@ impl Token {
     /// action the store then drops.
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// The ids the effect can be cancelled by. What its actions lead to is
+    /// started under them too.
+    pub(crate) fn tags(&self) -> &Arc<Tags> {
+        &self.tags
     }
 }
 
@@ -307,22 +316,6 @@ impl Registry {
                 }
             }
         }
-    }
-
-    /// Whether an action that has come off the queue is still wanted: it is
-    /// not if the effect that sent it has since been cancelled.
-    ///
-    /// Asked here, off the queue, because an effect can be cancelled with
-    /// its actions already queued behind the action that cancels it.
-    pub(crate) fn admits(&mut self, from: Option<Arc<Token>>) -> bool {
-        let Some(effect) = from else {
-            return true;
-        };
-        if effect.is_cancelled() {
-            return false;
-        }
-        self.release(effect);
-        true
     }
 
     /// Takes back a reference to a token that is done with: the one that
@@ -566,21 +559,22 @@ mod test {
         let held_by_queued_action = held_by_work.clone();
 
         registry.release(held_by_work);
-        assert!(registry.admits(Some(held_by_queued_action)));
+        assert!(!registry.is_empty());
+        registry.release(held_by_queued_action);
 
         assert!(registry.is_empty());
     }
 
     #[tokio::test]
-    async fn an_action_is_wanted_unless_its_effect_was_cancelled() {
+    async fn an_effect_is_marked_cancelled_only_by_one_of_its_ids() {
         let mut registry = Registry::default();
         let effect = started(&mut registry, CancelKey::new(StreamId(1)));
 
-        assert!(registry.admits(None), "an action from no effect at all");
-        assert!(registry.admits(Some(effect.clone())));
+        registry.cancel(&CancelKey::new(StreamId(2)));
+        assert!(!effect.is_cancelled());
 
         registry.cancel(&CancelKey::new(StreamId(1)));
-        assert!(!registry.admits(Some(effect)));
+        assert!(effect.is_cancelled());
     }
 
     #[tokio::test]
