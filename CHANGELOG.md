@@ -25,6 +25,13 @@ Some behaviour did change, listed under "Behaviour to know about".
   be anything a lookup by id can be written for.
 - **`case!` for cases with several fields**: `case!(Action::Row(id, action))`
   and `case!(Action::Moved { from, to })` are paths to a tuple of the fields.
+- **`KeyPath` and `path!`**: `path!(State.child)` is a path to a part of
+  the state, as `case!(Action::Child)` is to a case of the action. The two
+  place a child in its parent, and the same pair scopes the reducer,
+  `Scope::at(path, case, child)`, and the store, `store.scope_at(path, case)`.
+  A path leads through any number of fields, those of tuples included, and
+  can be kept in a constant. `Scope::new` and `Store::scope` are as they
+  were, for a child reached by more than a field.
 - **`Store::new_on`**: starts a store on a runtime from outside it, for an
   application whose main thread is not Tokio's.
 - **`Store::new_with_executor` and `Executor`**: runs a store on an executor

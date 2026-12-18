@@ -5,9 +5,11 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 
 use crate::action_sender::ActionSender;
+use crate::case_path::CasePath;
 use crate::change_observer::ChangeObserver;
 use crate::engine::{Check, Engine, On, Watch};
 use crate::executor::Executor;
+use crate::key_path::KeyPath;
 use crate::reducer::Reducer;
 use crate::state_provider::{BorrowedState, StateProvider};
 
@@ -526,6 +528,25 @@ where
             }),
             running: self.running.clone(),
         }
+    }
+
+    /// Derives a store over a child's state and actions from the two paths
+    /// that place the child in its parent: [`scope`](Store::scope), with the
+    /// paths [`Scope::at`](crate::Scope::at) was given.
+    ///
+    /// ```rust ignore
+    /// let child = store.scope_at(path!(State.child), case!(Action::Child));
+    /// ```
+    pub fn scope_at<ChildState, ChildAction>(
+        &self,
+        path: KeyPath<State, ChildState>,
+        case: CasePath<Action, ChildAction>,
+    ) -> Store<ChildState, ChildAction>
+    where
+        ChildState: Send + Sync + 'static,
+        ChildAction: Send + 'static,
+    {
+        self.scope(path.get_fn(), case.embed_fn())
     }
 
     /// Derives a store over child state that may be absent — an `Option` field,

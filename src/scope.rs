@@ -1,5 +1,6 @@
 use crate::case_path::CasePath;
 use crate::effect::EffectValue;
+use crate::key_path::KeyPath;
 use crate::{Effect, Reducer};
 
 /// How to reach a child's state from its parent's.
@@ -57,6 +58,23 @@ where
             case,
             child,
         }
+    }
+
+    /// Scopes to child state at a [`KeyPath`]: [`new`](Scope::new), with the
+    /// way to the child written as [`path!`](crate::path) writes it.
+    ///
+    /// ```rust ignore
+    /// Scope::at(path!(State.child), case!(Action::Child), child::Feature)
+    /// ```
+    ///
+    /// The same pair of paths derives the child's store:
+    /// [`Store::scope_at`](crate::Store::scope_at).
+    pub fn at(
+        path: KeyPath<ParentState, R::State>,
+        case: CasePath<ParentAction, R::Action>,
+        child: R,
+    ) -> Self {
+        Self::new(path.get_mut_fn(), case, child)
     }
 
     /// Scopes to child state that may be absent — an `Option` field, or one

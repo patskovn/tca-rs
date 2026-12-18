@@ -33,6 +33,15 @@
 //!     .reduce(state, action)
 //! ```
 //!
+//! Where the child's state is a field of the parent's, [`path!`] names it
+//! once for both the reducer and the store:
+//!
+//! ```rust ignore
+//! Scope::at(path!(State.child), case!(Action::Child), child::Feature)
+//!
+//! let child = store.scope_at(path!(State.child), case!(Action::Child));
+//! ```
+//!
 //! Composition **routes** rather than broadcasts: each action goes to the first
 //! reducer in the chain that claims it. Rust ownership makes this the only
 //! option — an owned action cannot be handed to two reducers — and it matches
@@ -46,6 +55,7 @@ mod effect;
 mod engine;
 mod executor;
 mod for_each;
+mod key_path;
 mod reducer;
 mod scope;
 mod state_provider;
@@ -60,6 +70,7 @@ pub use change_observer::ChangeObserver;
 pub use effect::Effect;
 pub use executor::{Executor, Task};
 pub use for_each::{ForEach, ForEachWithDelegate};
+pub use key_path::KeyPath;
 pub use reducer::{Combine, Reducer, ReducerExt, ReducerFn, reducer_fn};
 pub use scope::{Scope, ScopeWithDelegate};
 pub use state_provider::{BorrowedState, StateProvider};

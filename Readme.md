@@ -118,6 +118,27 @@ Composition **routes** rather than broadcasts: each action goes to the first
 reducer in the chain that claims it. Rust ownership makes this the only option —
 an owned action cannot be handed to two reducers.
 
+### Key paths
+
+Where the child's state is a field of the parent's, `path!` names it as
+`case!` names the action's case. The pair says where the child sits, and it
+scopes both the reducer and the store:
+
+```rust
+use tca::{case, path, Scope};
+
+// In the parent's reducer.
+Scope::at(path!(AppState.activity), case!(AppAction::Activity), activity::Feature)
+
+// In the parent's view.
+let activity = store.scope_at(path!(AppState.activity), case!(AppAction::Activity));
+```
+
+A path leads through as many fields as it takes, `path!(AppState.panels.left)`,
+those of tuples included, and both it and the case can be kept in constants, so
+that a child's place is written once. For a child that is not simply a field,
+`Scope::new` and `Store::scope` take the functions themselves.
+
 ### Optional and enum-shaped child state
 
 When a child's state may be absent, `Scope::optional` logs and no-ops instead of
