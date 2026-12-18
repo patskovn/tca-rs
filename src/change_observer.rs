@@ -15,8 +15,12 @@ use tokio::sync::watch;
 /// settled: it never sees an action half followed through.
 ///
 /// Every action is followed by a notification, but not always one of its own.
-/// Actions already waiting in the queue are reduced a few at a time, and the
-/// observers told after the first and after the last of them.
+/// An action sent on its own is told of at once. Actions that arrive faster
+/// than they are reduced are worked through in turns: a turn goes on until
+/// the queue is empty or a tenth of a millisecond has passed, and observers
+/// are told after its first action and after its last. So however fast
+/// actions pour in, an observer is woken a few thousand times a second at
+/// most, and always once more when they stop.
 ///
 /// # A notification does not promise the state changed
 ///
@@ -28,6 +32,11 @@ use tokio::sync::watch;
 /// sending the store input it will certainly ignore. In a terminal UI the
 /// usual culprit is mouse-motion events under `EnableMouseCapture`: filter
 /// those at the event loop rather than letting them reach the reducer.
+///
+/// An observer that cares for one part of the state can ask to be told of
+/// that part alone, with [`Store::observe_map`](crate::Store::observe_map).
+/// There the comparison is of the part, which is cheap, and an action that
+/// leaves it as it was wakes no one.
 ///
 /// # When the store stops
 ///

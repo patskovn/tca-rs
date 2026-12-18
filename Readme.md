@@ -142,6 +142,67 @@ store.scope_if_some(
 );
 ```
 
+### Collections
+
+`ForEach` runs a child on whichever element of a collection an action names.
+The action carries the element's id beside the child's action, and the first
+argument finds the element:
+
+```rust
+use tca::{case, Effect, ForEach, Reducer, ReducerExt};
+
+enum Action {
+    Row(RowId, row::Action),
+    Add(RowId),
+}
+
+impl Reducer for Feature {
+    type State = State;
+    type Action = Action;
+
+    fn reduce(&self, state: &mut State, action: Action) -> Effect<Action> {
+        ForEach::new(
+            |state: &mut State, id: &RowId| state.rows.get_mut(id),
+            case!(Action::Row(id, action)),
+            row::Feature,
+        )
+        // A row asks to be removed; the parent removes it, in the same pass.
+        .on_delegate(case!(row::Action::Delegated), |state: &mut State, id, delegated| {
+            match delegated {
+                row::Delegated::Deleted => {
+                    state.rows.remove(&id);
+                    Effect::cancel(row::LoadId(id))
+                }
+            }
+        })
+        .or_else(|state: &mut State, action| match action {
+            Action::Add(id) => { /* ... */ Effect::none() }
+            Action::Row(..) => unreachable!("claimed by the rows"),
+        })
+        .reduce(state, action)
+    }
+}
+```
+
+What a row's effects send comes back as that row's actions. An action for a
+row that has gone is logged and dropped: its effect was still in flight when
+the row was removed.
+
+Every row runs the same child, so a cancellation id the child uses is shared
+by all of them. Put the row's own id into it — `LoadId(row.id)` — to keep
+them apart.
+
+On the view's side, `Store::scope` takes closures, so a store for one row is
+derived by capturing its id:
+
+```rust
+store.scope_if_some(
+    move |state| state.rows.get(&id),
+    move |action| Action::Row(id, action),
+    |row| row::ui(frame, row),
+);
+```
+
 ## Effects
 
 Everything an action sets off with `Effect::send` is reduced there and then,
@@ -180,6 +241,64 @@ stops being wanted is dropped, so it cannot write into whatever replaced it.
 An effect can carry more than one id — a parent may tag what a child already
 tagged — and answers to each. An id also covers what its effect leads to:
 actions it sends, and the effects those start.
+
+## Watching part of the state
+
+`observe()` tells of every action, which is what a terminal UI that redraws
+the whole screen wants. A view that draws one part of the state wants to hear
+only when that part changes. `observe_map` gives it a channel of its own:
+
+```rust
+let mut unread = store.observe_map(|state: &State| state.inbox.unread);
+
+while unread.changed().await.is_ok() {
+    badge.set(*unread.borrow_and_update());
+}
+```
+
+The store works the value out after an action and compares it with the
+last. Only a change wakes the observer, so an action costs the wake-up of the
+views it concerns however many views there are, and a view can draw from the
+value it was sent without reading the store.
+
+The value is worked out each time observers are told, so keep it small. For a part of the
+state too big to clone and compare each time, wrap it in `Tracked` and watch
+its revision, which moves whenever the value is borrowed mutably:
+
+```rust
+struct State {
+    messages: Tracked<Vec<Message>>,
+    typing: bool,
+}
+
+// Told when the list is touched, and not when `typing` flips.
+let mut messages = store.observe_map(|state: &State| state.messages.revision());
+```
+
+Reducers use a `Tracked<T>` as they would the `T`: it dereferences to it.
+
+## In a GUI
+
+A GUI's main thread belongs to its UI framework, not to Tokio. `Store::new_on`
+starts the store on a runtime from anywhere:
+
+```rust
+let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+let store = tca::Store::new_on(runtime.handle(), Feature::new(dependencies), State::default());
+```
+
+The store's loop and its effects run on the runtime; `send`, `state` and
+`scope` work from any thread. What `observe` and `observe_map` return are
+Tokio `watch` receivers, which any executor can wait on, the UI framework's
+included. So a view holds a receiver for the part of the state it draws,
+waits on it in a task of the framework's, and asks to be redrawn when it
+changes.
+
+Two things to keep in mind there. `state()` holds a read lock: copy out what a
+frame needs and let it go, rather than holding it while drawing. And what
+lives in the framework — the text of an input being typed into, a scroll
+position, an animation — stays there; send the store an action when it
+changes something the rest of the application should know.
 
 ## When the store stops
 
@@ -229,14 +348,24 @@ scenarios and requires the same order from both.
 
 ## What it costs
 
-`cargo bench` measures it. On an M-series laptop, an action costs about 35 ns
-when others are queued behind it, and about 190 ns from `send` to the observer
-being woken when it is on its own. Reading state, cloning a store and routing
-an action through a `Scope` are a few nanoseconds each; deriving a scoped store
-is one allocation.
+`cargo bench` measures it. On an M-series laptop, an action costs about
+18 ns when others are queued behind it, and about 120 ns from `send` to the
+observer being woken when it is on its own. An effect that sends one action
+back is about 120 ns, and about 200 ns if it can be cancelled. Reading state,
+cloning a store and routing an action through a `Scope` are a few nanoseconds
+each; deriving a scoped store is one allocation.
+
+An action that starts nothing allocates nothing. An effect is three
+allocations: its future, its task and its sender. One that can be cancelled
+is six. `tests/allocations.rs` holds the store to these.
+
+A view watching through `observe_map` costs each action about a nanosecond
+when its value has not changed. With `observe`, a hundred views are a hundred
+wake-ups for every action: 4.95 µs an action against 329 ns.
 
 The store runs on a task of its own. On a multi-threaded runtime that puts it
-on another thread from the caller, and each action then costs two thread
-wake-ups — about 8 µs — which dwarfs everything above. It is still nothing
-at the rate a person presses keys; if it matters, a current-thread runtime
-avoids it.
+on another thread from the caller, and an action sent on its own then costs
+two thread wake-ups — about 5 µs — which dwarfs everything above. It is still
+nothing at the rate a person presses keys; if it matters, a current-thread
+runtime avoids it. Actions that arrive together do not pay it each: a burst
+there costs about 37 ns an action.

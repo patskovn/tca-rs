@@ -101,8 +101,54 @@ impl<Parent, Child> std::fmt::Debug for CasePath<Parent, Child> {
 ///
 /// The macro is `const`-compatible, so a case path can be stored in an
 /// associated constant.
+///
+/// # Cases with more than one field
+///
+/// Name the fields, and the path is to a tuple of them. This is the shape
+/// [`ForEach`](crate::ForEach) asks for, where an action carries the id of
+/// the element it is meant for:
+///
+/// ```rust
+/// # use tca::{case, CasePath};
+/// # #[derive(Debug, PartialEq)]
+/// # enum RowAction { Toggle }
+/// #[derive(Debug, PartialEq)]
+/// enum Action {
+///     Row(u32, RowAction),
+///     Renamed { row: u32, name: String },
+/// }
+///
+/// let row: CasePath<Action, (u32, RowAction)> = case!(Action::Row(id, action));
+/// assert_eq!(row.embed((7, RowAction::Toggle)), Action::Row(7, RowAction::Toggle));
+///
+/// let renamed: CasePath<Action, (u32, String)> = case!(Action::Renamed { row, name });
+/// assert!(renamed.extract(Action::Row(7, RowAction::Toggle)).is_err());
+/// ```
+///
+/// The names in a tuple case are only there to count the fields; those of a
+/// struct case must be its fields, in the order the tuple should have them.
 #[macro_export]
 macro_rules! case {
+    ($($segment:ident)::+ ( $($field:ident),+ $(,)? )) => {
+        $crate::CasePath::new(
+            |action| match action {
+                $($segment)::+($($field),+) => ::core::result::Result::Ok(($($field),+)),
+                #[allow(unreachable_patterns)]
+                other => ::core::result::Result::Err(other),
+            },
+            |($($field),+)| $($segment)::+($($field),+),
+        )
+    };
+    ($($segment:ident)::+ { $($field:ident),+ $(,)? }) => {
+        $crate::CasePath::new(
+            |action| match action {
+                $($segment)::+ { $($field),+ } => ::core::result::Result::Ok(($($field),+)),
+                #[allow(unreachable_patterns)]
+                other => ::core::result::Result::Err(other),
+            },
+            |($($field),+)| $($segment)::+ { $($field),+ },
+        )
+    };
     ($variant:path) => {
         $crate::CasePath::new(
             |action| match action {
@@ -150,6 +196,41 @@ mod test {
         let embedded = path.embed(ChildAction::Tick);
         assert_eq!(embedded, Action::Child(ChildAction::Tick));
         assert_eq!(path.extract(embedded), Ok(ChildAction::Tick));
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Listed {
+        Row(u32, ChildAction),
+        Moved { from: u32, to: u32 },
+        Cleared,
+    }
+
+    #[test]
+    fn a_case_with_two_fields_is_a_path_to_their_tuple() {
+        let path = case!(Listed::Row(id, action));
+        assert_eq!(
+            path.extract(Listed::Row(3, ChildAction::Tick)),
+            Ok((3, ChildAction::Tick))
+        );
+        assert_eq!(path.extract(Listed::Cleared), Err(Listed::Cleared));
+        assert_eq!(
+            path.embed((3, ChildAction::Tick)),
+            Listed::Row(3, ChildAction::Tick)
+        );
+    }
+
+    #[test]
+    fn a_case_with_named_fields_is_a_path_to_their_tuple() {
+        let path = case!(Listed::Moved { from, to });
+        assert_eq!(path.extract(Listed::Moved { from: 1, to: 2 }), Ok((1, 2)));
+        assert_eq!(path.embed((1, 2)), Listed::Moved { from: 1, to: 2 });
+        assert!(path.extract(Listed::Cleared).is_err());
+    }
+
+    #[test]
+    fn a_case_with_fields_is_usable_in_const_position() {
+        const ROW: CasePath<Listed, (u32, ChildAction)> = case!(Listed::Row(id, action));
+        assert!(ROW.extract(Listed::Cleared).is_err());
     }
 
     #[test]

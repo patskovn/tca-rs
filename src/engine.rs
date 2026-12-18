@@ -8,9 +8,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
+use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
-use tokio::task::{AbortHandle, JoinSet};
+use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::action_sender::{ActionSender, AnyActionSender};
 use crate::cancellation::{CancelKey, Registry, Tags, Token};
@@ -23,9 +25,18 @@ use crate::state_provider::BorrowedState;
 /// other would spin forever while holding the state write lock.
 const MAX_SYNC_DEPTH: usize = 128;
 
-/// How many actions already waiting in the queue are reduced in one turn of
-/// the loop, before observers are told and other tasks are let in.
-const TURN: usize = 16;
+/// How long one turn of the loop may go on reducing actions that are already
+/// waiting, before it makes way for the other tasks on its thread.
+///
+/// Time rather than a count, because what a turn costs everyone else is the
+/// time it holds the thread, and reducers differ by orders of magnitude. A
+/// count low enough to be safe for slow reducers makes fast ones yield every
+/// few hundred nanoseconds, and a yield costs more than that: on a runtime
+/// with drivers it polls them, and every notification wakes a thread.
+const SLICE: Duration = Duration::from_micros(100);
+
+/// How many actions a turn reduces between looks at the clock.
+const CLOCK_EVERY: usize = 16;
 
 /// How much room the loop's buffers keep between turns. One huge fan-out
 /// should not hold its memory for as long as the store lives.
@@ -46,6 +57,7 @@ pub(crate) struct Engine<State, Action: Send + 'static> {
     changes: watch::Receiver<u64>,
     /// Whether it has been logged that the store stopped taking actions.
     refusal_logged: AtomicBool,
+    watchers: Watchers<State>,
 }
 
 /// An action waiting to be reduced.
@@ -60,8 +72,8 @@ where
     Action: Send + 'static,
     State: Send + Sync + 'static,
 {
-    /// Starts the loop on the current Tokio runtime. The handle aborts it.
-    pub(crate) fn start<R>(reducer: R, state: State) -> (Arc<Self>, AbortHandle)
+    /// Starts the loop on `runtime`. The handle aborts it.
+    pub(crate) fn start<R>(runtime: &Handle, reducer: R, state: State) -> (Arc<Self>, AbortHandle)
     where
         R: Reducer<State = State, Action = Action> + Send + Sync + 'static,
     {
@@ -74,8 +86,11 @@ where
             queue,
             changes,
             refusal_logged: AtomicBool::new(false),
+            watchers: Watchers::default(),
         });
-        let run_loop = tokio::spawn(run(engine.clone(), queued, changed)).abort_handle();
+        let run_loop = runtime
+            .spawn(run(CloseOnStop(engine.clone()), queued, changed))
+            .abort_handle();
         (engine, run_loop)
     }
 }
@@ -108,6 +123,23 @@ impl<State, Action: Send + 'static> Engine<State, Action> {
         changes
     }
 
+    /// Starts watching the state with `check`. See [`Check`].
+    pub(crate) fn watch(&self, check: Check<State>) {
+        self.watchers.add(check, &self.state);
+    }
+
+    /// Tells everyone watching that the state has moved on.
+    fn tell(
+        &self,
+        changed: &watch::Sender<u64>,
+        generation: u64,
+        watching: &mut Vec<Check<State>>,
+    ) {
+        changed.send_replace(generation);
+        self.watchers.take(watching);
+        check(watching, &self.state);
+    }
+
     /// Reduces `action` and everything it synchronously sends, depth first,
     /// under one hold of the state lock. What must wait for the lock to be
     /// released is left in `pass.after`, in order.
@@ -119,6 +151,15 @@ impl<State, Action: Send + 'static> Engine<State, Action> {
         // of sends. None of those needs the stack.
         let mut depth = 0;
         loop {
+            if effect.tags.is_some() {
+                // Its ids have to be carried to whatever it leads to.
+                pass.walk.push(Walk {
+                    effect,
+                    depth,
+                    tags: None,
+                });
+                break;
+            }
             match effect.value {
                 EffectValue::None => return,
                 EffectValue::Async(job) => {
@@ -134,7 +175,7 @@ impl<State, Action: Send + 'static> Engine<State, Action> {
                 }
                 other => {
                     pass.walk.push(Walk {
-                        effect: Effect { value: other },
+                        effect: Effect::of(other),
                         depth,
                         tags: None,
                     });
@@ -149,6 +190,9 @@ impl<State, Action: Send + 'static> Engine<State, Action> {
             tags,
         }) = pass.walk.pop()
         {
+            // The ids the effect was tagged with, and those it was reached
+            // under.
+            let tags = Tags::under(effect.tags, tags);
             match effect.value {
                 EffectValue::None => {}
                 EffectValue::Send(next) => {
@@ -157,8 +201,12 @@ impl<State, Action: Send + 'static> Engine<State, Action> {
                         continue;
                     }
                     // What this action leads to comes off the stack next,
-                    // ahead of whatever was sent beside it.
+                    // ahead of whatever was sent beside it. Most lead to
+                    // nothing, and that need not go by way of the stack.
                     let effect = self.reducer.reduce(&mut state, next);
+                    if effect.is_none() {
+                        continue;
+                    }
                     pass.walk.push(Walk {
                         effect,
                         depth: depth + 1,
@@ -174,11 +222,6 @@ impl<State, Action: Send + 'static> Engine<State, Action> {
                             tags: tags.clone(),
                         }));
                 }
-                EffectValue::Cancellable { inner, id } => pass.walk.push(Walk {
-                    effect: *inner,
-                    depth,
-                    tags: Tags::with(id, tags),
-                }),
                 EffectValue::Async(job) => pass.after.push(After::Start(job, tags)),
                 EffectValue::Cancel(id) => pass.after.push(After::Cancel(id)),
                 EffectValue::Quit => {
@@ -232,7 +275,7 @@ impl<Action: Send + 'static> Pass<Action> {
     fn finish(
         &mut self,
         queue: &mpsc::UnboundedSender<Queued<Action>>,
-        effects: &mut JoinSet<Option<Arc<Token>>>,
+        effects: &mut InFlight,
         registry: &mut Registry,
     ) -> ControlFlow<()> {
         for after in self.after.drain(..) {
@@ -243,13 +286,14 @@ impl<Action: Send + 'static> Pass<Action> {
                         queue: queue.clone(),
                         from: token.clone(),
                     });
-                    let running = effects.spawn(Running {
+                    let running = tokio::spawn(Running {
                         work: job(sender),
                         token: token.clone(),
                     });
                     if let Some(token) = &token {
-                        registry.register(token, &running);
+                        registry.register(token, &running.abort_handle());
                     }
+                    effects.add(running);
                 }
                 After::Cancel(id) => {
                     let cancelled = registry.cancel(&id);
@@ -276,80 +320,237 @@ enum After<Action: Send + 'static> {
     Quit,
 }
 
+/// A projection of the state being watched for [`Store::observe_map`].
+///
+/// [`Store::observe_map`]: crate::Store::observe_map
+pub(crate) trait Watch<State>: Send {
+    /// Whether whoever was watching has stopped.
+    ///
+    /// Asked before every look, and answered without the state: a view onto
+    /// state that has since gone away could not be shown it, and its
+    /// watchers must still be let go of.
+    fn gone(&self) -> bool;
+
+    /// Given the state, works out its value, and if that differs from the
+    /// last one tells whoever is watching.
+    fn look(&mut self, state: &State);
+}
+
+pub(crate) type Check<State> = Box<dyn Watch<State>>;
+
+/// Where projections wait to be watched.
+///
+/// They are checked by the loop, on its own task, each time observers are
+/// told. That is what lets an action wake only the observers whose slice of
+/// the state it changed: the alternative is to wake them all and have each
+/// find out for itself, which costs a wake-up per observer per action.
+///
+/// The loop keeps the ones it is checking to itself, and takes new ones
+/// from here. So it holds no lock of this while it checks and tells, and a
+/// thread that is slow to let go of a value it was told of cannot hold up
+/// one that is asking to watch.
+struct Watchers<State> {
+    /// Set when there is something here the loop has not taken, so that it
+    /// need not lock to find nothing.
+    added: AtomicBool,
+    waiting: parking_lot::Mutex<Waiting<State>>,
+}
+
+struct Waiting<State> {
+    checks: Vec<Check<State>>,
+    /// Set when the loop ends. What is added afterwards is dropped at once,
+    /// which is how its observer learns the store has stopped.
+    closed: bool,
+}
+
+impl<State> Default for Watchers<State> {
+    fn default() -> Self {
+        Self {
+            added: AtomicBool::new(false),
+            waiting: parking_lot::Mutex::new(Waiting {
+                checks: Vec::new(),
+                closed: false,
+            }),
+        }
+    }
+}
+
+impl<State> Watchers<State> {
+    fn add(&self, mut check: Check<State>, state: &parking_lot::RwLock<State>) {
+        let mut waiting = self.waiting.lock();
+        if waiting.closed {
+            return;
+        }
+        // Flagged before it looks at the state, not after. The loop reads
+        // the flag once it has let go of the state, so either it finds it
+        // set and waits here for the lock, or it had already reduced and
+        // this first look sees what it did. Flagged afterwards, an action
+        // could fall between the look and the flag and go untold. The
+        // state's lock is what orders the two, so the flag can be relaxed.
+        self.added.store(true, Ordering::Relaxed);
+        // The value its observer was given was read before this lock was
+        // taken, and may be out of date already.
+        check.look(&state.read_recursive());
+        waiting.checks.push(check);
+    }
+
+    /// Moves what has been added since the last time into `watching`.
+    fn take(&self, watching: &mut Vec<Check<State>>) {
+        if self.added.swap(false, Ordering::Relaxed) {
+            watching.append(&mut self.waiting.lock().checks);
+        }
+    }
+
+    fn close(&self) {
+        let waiting = {
+            let mut waiting = self.waiting.lock();
+            waiting.closed = true;
+            std::mem::take(&mut waiting.checks)
+        };
+        // Dropped outside the lock: a projection may own anything at all.
+        drop(waiting);
+    }
+}
+
+/// Shows the state to everything watching it, and lets go of what no one is
+/// watching through any more.
+fn check<State>(watching: &mut Vec<Check<State>>, state: &parking_lot::RwLock<State>) {
+    if watching.is_empty() {
+        return;
+    }
+    let state = state.read_recursive();
+    watching.retain_mut(|check| {
+        if check.gone() {
+            return false;
+        }
+        check.look(&state);
+        true
+    });
+}
+
+/// Closes the watchers when the loop ends, however it ends: it returns, it
+/// is aborted, or a reducer panics in it.
+///
+/// It is made before the loop's task is, and handed to it. A store dropped
+/// before its loop has run once never reaches the loop's first line, and a
+/// guard made there would never have closed anything.
+struct CloseOnStop<State, Action: Send + 'static>(Arc<Engine<State, Action>>);
+
+impl<State, Action: Send + 'static> Drop for CloseOnStop<State, Action> {
+    fn drop(&mut self) {
+        self.0.watchers.close();
+    }
+}
+
+/// The effects whose work may still be running.
+///
+/// Nothing reports back when an effect ends. Those that have ended are
+/// dropped from the list each time it has doubled, so the cost per effect is
+/// constant and the list is never more than twice the effects that were in
+/// flight when it was last cleared, give or take a few dozen. What is kept
+/// of an ended effect until then is its handle and the task's own block of
+/// memory, not anything it captured. Hearing of each ending as it happens would mean
+/// a wake-up of the loop per effect, and a place to wait for them that every
+/// turn of the loop had to poll.
+#[derive(Default)]
+pub(crate) struct InFlight {
+    effects: Vec<JoinHandle<()>>,
+    sweep_at: usize,
+}
+
+impl InFlight {
+    fn add(&mut self, effect: JoinHandle<()>) {
+        if self.effects.len() >= self.sweep_at {
+            self.effects.retain(|effect| !effect.is_finished());
+            self.sweep_at = (self.effects.len() * 2).max(64);
+        }
+        self.effects.push(effect);
+    }
+}
+
+impl Drop for InFlight {
+    /// The store has stopped: whatever is still running is ended.
+    fn drop(&mut self) {
+        for effect in &self.effects {
+            effect.abort();
+        }
+    }
+}
+
 async fn run<State, Action>(
-    engine: Arc<Engine<State, Action>>,
+    close: CloseOnStop<State, Action>,
     mut queued: mpsc::UnboundedReceiver<Queued<Action>>,
     changed: watch::Sender<u64>,
 ) where
     Action: Send + 'static,
     State: Send + Sync + 'static,
 {
-    // Dropped with the loop, which aborts whatever is still running.
-    let mut effects: JoinSet<Option<Arc<Token>>> = JoinSet::new();
+    let engine = &close.0;
+    // Dropped with the loop, which ends whatever is still running.
+    let mut effects = InFlight::default();
     let mut registry = Registry::default();
     let mut pass = Pass::new();
     let mut generation = 0u64;
+    // The projections being watched. Dropped with the loop, which is how
+    // their observers learn the store has stopped.
+    let mut watching: Vec<Check<State>> = Vec::new();
 
-    loop {
-        tokio::select! {
-            next = queued.recv() => {
-                // A turn: this action, and up to `TURN` in all if more are
-                // already waiting behind it.
-                let told = generation;
-                let mut taken = 0;
-                let mut quit = false;
-                let mut next = next;
-                while let Some(Queued { action, from }) = next.take() {
-                    if registry.admits(from) {
-                        engine.reduce(action, &mut pass);
-                        generation += 1;
-                        // Observers hear of the first change at once, so they
-                        // can be on their way while the rest are reduced.
-                        if generation == told + 1 {
-                            changed.send_replace(generation);
-                        }
-                        if pass
-                            .finish(&engine.queue, &mut effects, &mut registry)
-                            .is_break()
-                        {
-                            quit = true;
-                            break;
-                        }
-                    }
-                    taken += 1;
-                    if taken < TURN {
-                        next = queued.try_recv().ok();
-                    }
+    // Ends when every sender is gone. The engine holds one, so in practice
+    // the loop is ended from outside, or by a quit.
+    while let Some(first) = queued.recv().await {
+        // A turn: this action, and those already waiting behind it, until
+        // the queue is empty or the turn has had its time.
+        let told = generation;
+        let mut taken = 0usize;
+        let mut backlog_since: Option<Instant> = None;
+        let mut out_of_time = false;
+        let mut quit = false;
+        let mut next = Some(first);
+        while let Some(Queued { action, from }) = next.take() {
+            if registry.admits(from) {
+                engine.reduce(action, &mut pass);
+                generation += 1;
+                // Observers hear of the first change at once, so they can
+                // be on their way while the rest are reduced.
+                if generation == told + 1 {
+                    engine.tell(&changed, generation, &mut watching);
                 }
-                // And of the last, if others followed. They could not have
-                // told the ones in between apart: `watch` keeps only the
-                // latest, and telling them costs more than most reducers do.
-                if generation > told + 1 {
-                    changed.send_replace(generation);
-                }
-                if quit || taken == 0 {
-                    // Quit, or every sender is gone.
+                if pass
+                    .finish(&engine.queue, &mut effects, &mut registry)
+                    .is_break()
+                {
+                    quit = true;
                     break;
                 }
-                pass.trim();
-                if taken == TURN {
-                    // More may be waiting. Reading the queue with `try_recv`
-                    // spends none of the task's budget, so make way here.
-                    tokio::task::yield_now().await;
-                }
             }
-            // Without this, finished tasks would pile up in the set for as
-            // long as the store lives.
-            Some(finished) = effects.join_next(), if !effects.is_empty() => {
-                match finished {
-                    // Still cancellable if it has actions in the queue.
-                    Ok(Some(effect)) => registry.release(effect),
-                    Ok(None) => {}
-                    // Cancelled, and forgotten when it was.
-                    Err(err) if err.is_cancelled() => {}
-                    Err(err) => log::error!("effect task failed: {err}"),
-                }
+            taken += 1;
+            if taken.is_multiple_of(CLOCK_EVERY)
+                && backlog_since.is_some_and(|since| since.elapsed() >= SLICE)
+            {
+                out_of_time = true;
+                break;
             }
+            next = queued.try_recv().ok();
+            // An action on its own, which is how an application sends them,
+            // never looks at the clock.
+            if taken == 1 && next.is_some() {
+                backlog_since = Some(Instant::now());
+            }
+        }
+        // And of the last, if others followed. They could not have told
+        // the ones in between apart: `watch` keeps only the latest, and
+        // telling them costs more than most reducers do.
+        if generation > told + 1 {
+            engine.tell(&changed, generation, &mut watching);
+        }
+        if quit {
+            break;
+        }
+        pass.trim();
+        if out_of_time {
+            // More may be waiting. Reading the queue with `try_recv` spends
+            // none of the task's budget, so make way here.
+            tokio::task::yield_now().await;
         }
     }
 }
@@ -387,24 +588,27 @@ impl<Action: Send + 'static> ActionSender for EffectSender<Action> {
 }
 
 /// An effect's work as the loop runs it. It holds the effect's token while
-/// it runs, and hands it back when it ends, for the registry to release.
+/// it runs, and lets go of it when it ends: an effect can be cancelled for
+/// as long as its token is held somewhere.
 ///
-/// A panic in the work ends it like any other ending. Left to unwind, it
-/// would take the token with it unreleased, and the registry would know of
-/// the effect until its next sweep.
+/// A panic in the work ends it like any other ending, and is logged here,
+/// because nothing waits on the task to hear of it.
 struct Running {
     work: AsyncAction,
     token: Option<Arc<Token>>,
 }
 
 impl Future for Running {
-    type Output = Option<Arc<Token>>;
+    type Output = ();
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let work = self.work.as_mut();
         match catch_unwind(AssertUnwindSafe(|| work.poll(cx))) {
             Ok(Poll::Pending) => Poll::Pending,
-            Ok(Poll::Ready(())) => Poll::Ready(self.token.take()),
+            Ok(Poll::Ready(())) => {
+                self.token = None;
+                Poll::Ready(())
+            }
             Err(panic) => {
                 let said = panic
                     .downcast_ref::<&str>()
@@ -412,7 +616,8 @@ impl Future for Running {
                     .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
                     .unwrap_or("a panic that was not a string");
                 log::error!("effect panicked: {said}");
-                Poll::Ready(self.token.take())
+                self.token = None;
+                Poll::Ready(())
             }
         }
     }
@@ -421,11 +626,12 @@ impl Future for Running {
 #[cfg(test)]
 mod test {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[derive(Hash, PartialEq, Eq)]
     struct Id;
 
-    fn poll_once(running: &mut Running) -> Poll<Option<Arc<Token>>> {
+    fn poll_once(running: &mut Running) -> Poll<()> {
         let mut cx = Context::from_waker(std::task::Waker::noop());
         Pin::new(running).poll(&mut cx)
     }
@@ -436,21 +642,25 @@ mod test {
     }
 
     #[test]
-    fn work_that_ends_hands_its_token_back() {
+    fn work_that_ends_lets_go_of_its_token() {
+        let token = token();
         let mut running = Running {
             work: Box::pin(async {}),
-            token: Some(token()),
+            token: Some(token.clone()),
         };
-        assert!(matches!(poll_once(&mut running), Poll::Ready(Some(_))));
+        assert!(poll_once(&mut running).is_ready());
+        assert_eq!(Arc::strong_count(&token), 1);
     }
 
     #[test]
     fn work_that_waits_keeps_its_token() {
+        let token = token();
         let mut running = Running {
             work: Box::pin(std::future::pending()),
-            token: Some(token()),
+            token: Some(token.clone()),
         };
         assert!(poll_once(&mut running).is_pending());
+        assert_eq!(Arc::strong_count(&token), 2);
     }
 
     /// One enormous pass must not leave the loop holding its memory.
@@ -472,14 +682,219 @@ mod test {
         assert!(pass.after.capacity() < 1_000, "{}", pass.after.capacity());
     }
 
-    /// The token must come back even from work that panics, or its effect is
-    /// never forgotten.
+    /// The token must be let go of even by work that panics, or its effect
+    /// stays cancellable for as long as the task is remembered.
     #[test]
-    fn work_that_panics_hands_its_token_back() {
+    fn work_that_panics_lets_go_of_its_token() {
+        let token = token();
         let mut running = Running {
             work: Box::pin(async { panic!("a bug in an effect") }),
-            token: Some(token()),
+            token: Some(token.clone()),
         };
-        assert!(matches!(poll_once(&mut running), Poll::Ready(Some(_))));
+        assert!(poll_once(&mut running).is_ready());
+        assert_eq!(Arc::strong_count(&token), 1);
+    }
+
+    /// A check that counts its looks and stays for as long as `watched`.
+    struct Counting {
+        looks: Arc<AtomicUsize>,
+        watched: Arc<AtomicBool>,
+        saw: Arc<AtomicUsize>,
+    }
+
+    impl Watch<u32> for Counting {
+        fn gone(&self) -> bool {
+            !self.watched.load(Ordering::SeqCst)
+        }
+
+        fn look(&mut self, state: &u32) {
+            self.looks.fetch_add(1, Ordering::SeqCst);
+            self.saw.store(*state as usize, Ordering::SeqCst);
+        }
+    }
+
+    fn counting(looks: &Arc<AtomicUsize>, watched: &Arc<AtomicBool>) -> Check<u32> {
+        Box::new(Counting {
+            looks: looks.clone(),
+            watched: watched.clone(),
+            saw: Arc::default(),
+        })
+    }
+
+    /// What the loop does each time it tells observers.
+    fn told(
+        watchers: &Watchers<u32>,
+        watching: &mut Vec<Check<u32>>,
+        state: &parking_lot::RwLock<u32>,
+    ) {
+        watchers.take(watching);
+        check(watching, state);
+    }
+
+    #[test]
+    fn a_check_looks_once_as_it_is_added_and_again_each_time_after() {
+        let state = parking_lot::RwLock::new(0u32);
+        let watchers = Watchers::default();
+        let mut watching = Vec::new();
+        let looks = Arc::new(AtomicUsize::new(0));
+        let watched = Arc::new(AtomicBool::new(true));
+
+        watchers.add(counting(&looks, &watched), &state);
+        assert_eq!(looks.load(Ordering::SeqCst), 1);
+
+        told(&watchers, &mut watching, &state);
+        told(&watchers, &mut watching, &state);
+        assert_eq!(looks.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_check_no_one_is_watching_through_is_dropped_without_a_look() {
+        let state = parking_lot::RwLock::new(0u32);
+        let watchers = Watchers::default();
+        let mut watching = Vec::new();
+        let looks = Arc::new(AtomicUsize::new(0));
+        let watched = Arc::new(AtomicBool::new(true));
+        watchers.add(counting(&looks, &watched), &state);
+        watchers.add(counting(&looks, &Arc::new(AtomicBool::new(true))), &state);
+
+        watched.store(false, Ordering::SeqCst);
+        told(&watchers, &mut watching, &state);
+
+        assert_eq!(watching.len(), 1);
+        assert_eq!(
+            Arc::strong_count(&looks),
+            2,
+            "the dropped check is still held"
+        );
+        assert_eq!(
+            looks.load(Ordering::SeqCst),
+            3,
+            "two as added, one for the one left"
+        );
+    }
+
+    /// With nothing watched, telling observers must not take a lock: it is
+    /// on the path of every action.
+    #[test]
+    fn nothing_is_flagged_when_nothing_was_added() {
+        let state = parking_lot::RwLock::new(0u32);
+        let watchers = Watchers::default();
+        let mut watching = Vec::new();
+        assert!(!watchers.added.load(Ordering::SeqCst));
+
+        watchers.add(
+            counting(&Arc::default(), &Arc::new(AtomicBool::new(true))),
+            &state,
+        );
+        assert!(watchers.added.load(Ordering::SeqCst));
+
+        told(&watchers, &mut watching, &state);
+        assert!(!watchers.added.load(Ordering::SeqCst));
+        assert!(watchers.waiting.lock().checks.is_empty());
+    }
+
+    #[test]
+    fn closing_drops_what_is_waiting_and_whatever_is_added_afterwards() {
+        let state = parking_lot::RwLock::new(0u32);
+        let watchers = Watchers::default();
+        let looks = Arc::new(AtomicUsize::new(0));
+        let watched = Arc::new(AtomicBool::new(true));
+        watchers.add(counting(&looks, &watched), &state);
+
+        watchers.close();
+        assert_eq!(Arc::strong_count(&looks), 1, "held after closing");
+
+        watchers.add(counting(&looks, &watched), &state);
+        assert_eq!(Arc::strong_count(&looks), 1, "added after closing");
+        assert_eq!(looks.load(Ordering::SeqCst), 1, "looked after closing");
+    }
+
+    /// A check may be handed the state while a reader holds it: the view
+    /// that asks to watch is often in the middle of drawing.
+    #[test]
+    fn a_check_is_added_while_the_state_is_being_read() {
+        let state = parking_lot::RwLock::new(7u32);
+        let watchers = Watchers::default();
+        let reading = state.read();
+
+        let saw = Arc::new(AtomicUsize::new(0));
+        watchers.add(
+            Box::new(Counting {
+                looks: Arc::default(),
+                watched: Arc::new(AtomicBool::new(true)),
+                saw: saw.clone(),
+            }),
+            &state,
+        );
+
+        assert_eq!(saw.load(Ordering::SeqCst), 7);
+        drop(reading);
+    }
+
+    /// The loop holds no lock of the watchers while it checks, so a check
+    /// that is slow, or stuck behind a reader of its channel, does not keep
+    /// another from being added.
+    #[test]
+    fn a_check_can_be_added_while_others_are_being_checked() {
+        struct AddsAnother {
+            watchers: Arc<Watchers<u32>>,
+            state: Arc<parking_lot::RwLock<u32>>,
+            looks: Arc<AtomicUsize>,
+        }
+        impl Watch<u32> for AddsAnother {
+            fn gone(&self) -> bool {
+                false
+            }
+            fn look(&mut self, _: &u32) {
+                let watched = Arc::new(AtomicBool::new(true));
+                self.watchers
+                    .add(counting(&self.looks, &watched), &self.state);
+            }
+        }
+
+        let state = Arc::new(parking_lot::RwLock::new(0u32));
+        let watchers = Arc::new(Watchers::default());
+        let mut watching: Vec<Check<u32>> = vec![Box::new(AddsAnother {
+            watchers: watchers.clone(),
+            state: state.clone(),
+            looks: Arc::default(),
+        })];
+
+        told(&watchers, &mut watching, &state);
+        assert_eq!(watching.len(), 1);
+        told(&watchers, &mut watching, &state);
+        assert_eq!(watching.len(), 2);
+    }
+
+    /// Effects that have ended must not be remembered for as long as the
+    /// store lives.
+    #[tokio::test]
+    async fn effects_that_have_ended_do_not_pile_up() {
+        let mut effects = InFlight::default();
+        for _ in 0..10_000 {
+            effects.add(tokio::spawn(async {}));
+            tokio::task::yield_now().await;
+        }
+        assert!(effects.effects.len() <= 128, "{}", effects.effects.len());
+    }
+
+    #[tokio::test]
+    async fn effects_still_running_are_kept_and_ended_with_the_store() {
+        let mut effects = InFlight::default();
+        let running: Vec<_> = (0..500)
+            .map(|_| {
+                let effect = tokio::spawn(std::future::pending::<()>());
+                let abort = effect.abort_handle();
+                effects.add(effect);
+                abort
+            })
+            .collect();
+        assert_eq!(effects.effects.len(), 500);
+
+        drop(effects);
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(running.iter().all(AbortHandle::is_finished));
     }
 }

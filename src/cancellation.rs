@@ -1,7 +1,7 @@
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
-use std::hash::{Hash, Hasher};
+use std::collections::hash_map::{DefaultHasher, Entry};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -22,20 +22,12 @@ impl<T: Hash + Eq + Send + Sync + 'static> CancelId for T {}
 /// Object-safe view of a [`CancelId`], so ids of different concrete types can
 /// live in one registry.
 trait AnyCancelId: Send + Sync {
-    fn dyn_hash(&self, state: &mut dyn Hasher);
     fn dyn_eq(&self, other: &dyn AnyCancelId) -> bool;
     fn as_any(&self) -> &dyn Any;
     fn type_name(&self) -> &'static str;
 }
 
 impl<T: CancelId> AnyCancelId for T {
-    fn dyn_hash(&self, mut state: &mut dyn Hasher) {
-        // Mix in the type id so that, say, `StreamId(1)` and `TimerId(1)`
-        // land in different buckets rather than relying on `dyn_eq` alone.
-        std::any::TypeId::of::<T>().hash(&mut state);
-        self.hash(&mut state);
-    }
-
     fn dyn_eq(&self, other: &dyn AnyCancelId) -> bool {
         other
             .as_any()
@@ -53,24 +45,64 @@ impl<T: CancelId> AnyCancelId for T {
 }
 
 /// A type-erased, cheaply cloneable cancellation id.
+///
+/// One pointer and its vtable, with the hash kept beside the id rather than
+/// in the key: an [`Effect`](crate::Effect) can hold a key, and every effect
+/// is as big as the biggest thing one can hold.
 #[derive(Clone)]
-pub struct CancelKey(Arc<dyn AnyCancelId>);
+pub struct CancelKey(Arc<Hashed<dyn AnyCancelId>>);
+
+struct Hashed<Id: ?Sized> {
+    /// The id's hash, worked out once, while its type is still known. An
+    /// effect's id is looked up when it starts, when it ends, and when it
+    /// is cancelled; hashing it through a `dyn Hasher` each time was most
+    /// of what tagging an effect cost.
+    hash: u64,
+    id: Id,
+}
 
 impl CancelKey {
-    pub(crate) fn new(id: impl CancelId) -> Self {
-        Self(Arc::new(id))
+    pub(crate) fn new<T: CancelId>(id: T) -> Self {
+        let mut hasher = DefaultHasher::new();
+        // The type goes in too, so that, say, `StreamId(1)` and `TimerId(1)`
+        // land in different buckets rather than relying on `dyn_eq` alone.
+        TypeId::of::<T>().hash(&mut hasher);
+        id.hash(&mut hasher);
+        Self(Arc::new(Hashed {
+            hash: hasher.finish(),
+            id,
+        }))
     }
 }
 
 impl Hash for CancelKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.dyn_hash(state);
+        state.write_u64(self.0.hash);
     }
 }
 
 impl PartialEq for CancelKey {
     fn eq(&self, other: &Self) -> bool {
-        self.0.dyn_eq(other.0.as_ref())
+        self.0.hash == other.0.hash && self.0.id.dyn_eq(&other.0.id)
+    }
+}
+
+/// Passes on the hash a [`CancelKey`] already carries, rather than hashing
+/// it a second time.
+#[derive(Default)]
+struct Prehashed(u64);
+
+impl Hasher for Prehashed {
+    fn write_u64(&mut self, hash: u64) {
+        self.0 = hash;
+    }
+
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("only a CancelKey is hashed here, and it writes one u64");
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
     }
 }
 
@@ -79,12 +111,12 @@ impl Eq for CancelKey {}
 impl std::fmt::Debug for CancelKey {
     /// Ids need not be `Debug`, so this names the type and no more.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "CancelKey({})", self.0.type_name())
+        write!(f, "CancelKey({})", self.0.id.type_name())
     }
 }
 
-/// The ids an effect runs under, innermost first: its own, then those of
-/// every `cancellable` effect it sits inside.
+/// The ids an effect runs under: its own, and those of every `cancellable`
+/// effect it sits inside.
 ///
 /// A chain rather than a list, so the effects merged under one id share it.
 pub(crate) struct Tags {
@@ -101,6 +133,21 @@ impl Tags {
         Some(Arc::new(Tags { id, outer }))
     }
 
+    /// The ids of `inner` added to those of `outer`: what an effect tagged
+    /// `inner` runs under when it is reached through one tagged `outer`.
+    ///
+    /// Nearly always one of the two is empty, and the other is passed on as
+    /// it is.
+    pub(crate) fn under(inner: Option<Arc<Tags>>, outer: Option<Arc<Tags>>) -> Option<Arc<Tags>> {
+        match (inner, outer) {
+            (None, outer) => outer,
+            (inner, None) => inner,
+            (Some(inner), outer) => inner
+                .ids()
+                .fold(outer, |outer, id| Tags::with(id.clone(), outer)),
+        }
+    }
+
     pub(crate) fn contains(&self, id: &CancelKey) -> bool {
         self.ids().any(|known| known == id)
     }
@@ -112,6 +159,12 @@ impl Tags {
             next = tags.outer.as_deref();
             Some(&tags.id)
         })
+    }
+}
+
+impl std::fmt::Debug for Tags {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.ids()).finish()
     }
 }
 
@@ -151,6 +204,62 @@ struct Known {
     abort: AbortHandle,
 }
 
+/// The effects known under one id, in the order they were started.
+///
+/// Nearly always there is one: an id names a request, a stream, a timer. It
+/// is kept in place, and a list is only made when a second effect is started
+/// under an id that already has one.
+enum Under {
+    One(Known),
+    Many(Vec<Known>),
+}
+
+impl Under {
+    fn as_slice(&self) -> &[Known] {
+        match self {
+            Self::One(known) => std::slice::from_ref(known),
+            Self::Many(known) => known,
+        }
+    }
+
+    fn push(&mut self, known: Known) {
+        match self {
+            Self::Many(list) => list.push(known),
+            Self::One(_) => {
+                let Self::One(first) = std::mem::replace(self, Self::Many(Vec::new())) else {
+                    unreachable!("matched as one just above");
+                };
+                *self = Self::Many(vec![first, known]);
+            }
+        }
+    }
+
+    /// Forgets the effect started at `order`. True if none are left.
+    fn remove(&mut self, order: u64) -> bool {
+        match self {
+            Self::One(known) => known.order == order,
+            Self::Many(list) => {
+                if let Ok(at) = list.binary_search_by_key(&order, |known| known.order) {
+                    list.remove(at);
+                }
+                list.is_empty()
+            }
+        }
+    }
+
+    /// Keeps the effects whose tokens are still held somewhere. Returns how
+    /// many those are.
+    fn retain_live(&mut self) -> usize {
+        match self {
+            Self::One(known) => usize::from(known.token.strong_count() > 0),
+            Self::Many(list) => {
+                list.retain(|known| known.token.strong_count() > 0);
+                list.len()
+            }
+        }
+    }
+}
+
 /// The effects that can still be cancelled, by id.
 ///
 /// That is more than the ones still running. An effect whose work has ended
@@ -161,7 +270,7 @@ struct Known {
 #[derive(Default)]
 pub(crate) struct Registry {
     /// Under each id, its effects in the order they were started.
-    known: HashMap<CancelKey, Vec<Known>>,
+    known: HashMap<CancelKey, Under, BuildHasherDefault<Prehashed>>,
     started: u64,
     /// When `started` reaches this, effects whose tokens are gone are swept.
     sweep_at: u64,
@@ -184,13 +293,19 @@ impl Registry {
             self.sweep();
         }
         for id in token.tags.ids() {
-            // Tokens are registered in the order they were made, so each
-            // list stays sorted and `forget` can search it.
-            self.known.entry(id.clone()).or_default().push(Known {
+            let known = Known {
                 order: token.order,
                 token: Arc::downgrade(token),
                 abort: abort.clone(),
-            });
+            };
+            // Tokens are registered in the order they were made, so each
+            // list stays sorted and `forget` can search it.
+            match self.known.entry(id.clone()) {
+                Entry::Occupied(mut under) => under.get_mut().push(known),
+                Entry::Vacant(free) => {
+                    free.insert(Under::One(known));
+                }
+            }
         }
     }
 
@@ -210,9 +325,13 @@ impl Registry {
         true
     }
 
-    /// Takes back a reference to a token that is done with: the one an
-    /// effect's work held until it ended, or the one that came off the queue
-    /// with an action. If it was the last, the effect is forgotten.
+    /// Takes back a reference to a token that is done with: the one that
+    /// came off the queue with an action. If it was the last, the effect is
+    /// forgotten.
+    ///
+    /// An effect whose work ends with nothing of its own left in the queue
+    /// lets go of the last reference where the registry does not see it.
+    /// Those are found by [`sweep`](Self::sweep).
     pub(crate) fn release(&mut self, token: Arc<Token>) {
         // Only this registry can make new references, and it is not doing so
         // now, so the count cannot rise behind this check.
@@ -234,7 +353,7 @@ impl Registry {
             order,
             token,
             abort,
-        } in &known
+        } in known.as_slice()
         {
             abort.abort();
             let Some(token) = token.upgrade() else {
@@ -252,30 +371,28 @@ impl Registry {
     }
 
     fn forget(&mut self, id: &CancelKey, order: u64) {
-        let Entry::Occupied(mut under_id) = self.known.entry(id.clone()) else {
-            return;
-        };
-        let known = under_id.get_mut();
-        if let Ok(at) = known.binary_search_by_key(&order, |known| known.order) {
-            known.remove(at);
-        }
-        if known.is_empty() {
-            under_id.remove();
+        if self
+            .known
+            .get_mut(id)
+            .is_some_and(|under| under.remove(order))
+        {
+            self.known.remove(id);
         }
     }
 
     /// Drops effects whose tokens are gone.
     ///
     /// `release` forgets an effect when it is handed the last reference, but
-    /// the last reference can also be a sender the effect gave away, dropped
-    /// somewhere out of sight. Those are found here. It runs once the number
-    /// of effects started has doubled, so its cost per effect stays constant.
+    /// the last reference is as often let go of out of sight: by the effect's
+    /// work as it ends, or with a sender the effect gave away. Those are
+    /// found here. It runs once the number of effects started has doubled,
+    /// so its cost per effect stays constant.
     fn sweep(&mut self) {
         let mut left = 0;
-        self.known.retain(|_, known| {
-            known.retain(|known| known.token.strong_count() > 0);
-            left += known.len() as u64;
-            !known.is_empty()
+        self.known.retain(|_, under| {
+            let live = under.retain_live();
+            left += live as u64;
+            live > 0
         });
         self.sweep_at = self.started + left.max(64);
     }
@@ -295,6 +412,33 @@ mod test {
 
     #[derive(Hash, PartialEq, Eq)]
     struct TimerId(u32);
+
+    #[test]
+    fn ids_of_an_effect_are_added_to_those_it_is_reached_under() {
+        #[derive(Hash, PartialEq, Eq)]
+        struct Id(u8);
+        let key = |n| CancelKey::new(Id(n));
+        let chain = |ids: &[u8]| {
+            ids.iter()
+                .fold(None, |outer, id| Tags::with(key(*id), outer))
+        };
+
+        // Either side alone is passed on as it is, not rebuilt.
+        let outer = chain(&[1]);
+        let same = Tags::under(None, outer.clone()).expect("the outer ids");
+        assert!(Arc::ptr_eq(&same, outer.as_ref().expect("one id")));
+        let inner = chain(&[2]);
+        let same = Tags::under(inner.clone(), None).expect("the inner ids");
+        assert!(Arc::ptr_eq(&same, inner.as_ref().expect("one id")));
+        assert!(Tags::under(None, None).is_none());
+
+        // Both: every id of each, and one shared by the two only once.
+        let both = Tags::under(chain(&[2, 3]), chain(&[1, 3])).expect("three ids");
+        assert_eq!(both.ids().count(), 3);
+        for id in 1..=3 {
+            assert!(both.contains(&key(id)));
+        }
+    }
 
     #[test]
     fn same_id_is_equal() {
@@ -482,7 +626,11 @@ mod test {
             drop(token);
         }
 
-        let known: usize = registry.known.values().map(Vec::len).sum();
+        let known: usize = registry
+            .known
+            .values()
+            .map(|under| under.as_slice().len())
+            .sum();
         assert!(known <= 128, "{known} dead effects are still known");
     }
 }

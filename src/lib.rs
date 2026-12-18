@@ -10,8 +10,9 @@
 //! * [`Effect`] describes work for the store to run: async jobs, further
 //!   actions, cancellation.
 //! * [`Store`] owns the state and runs the loop; [`Store::scope`] derives
-//!   child stores for subviews.
-//! * [`Scope`] and [`ReducerExt`] compose reducers.
+//!   child stores for subviews, and [`Store::observe_map`] tells a view when
+//!   its part of the state has changed.
+//! * [`Scope`], [`ForEach`] and [`ReducerExt`] compose reducers.
 //! * [`TestStore`] drives a reducer synchronously with exhaustive assertions.
 //!
 //! # Composing features
@@ -41,19 +42,23 @@ mod case_path;
 mod change_observer;
 mod effect;
 mod engine;
+mod for_each;
 mod reducer;
 mod scope;
 mod state_provider;
 mod store;
 mod test_store;
+mod tracked;
 
 pub use action_sender::{ActionSender, AnyActionSender};
 pub use cancellation::CancelId;
 pub use case_path::CasePath;
 pub use change_observer::ChangeObserver;
 pub use effect::Effect;
+pub use for_each::{ForEach, ForEachWithDelegate};
 pub use reducer::{Combine, Reducer, ReducerExt, ReducerFn, reducer_fn};
 pub use scope::{Scope, ScopeWithDelegate};
 pub use state_provider::{BorrowedState, StateProvider};
 pub use store::Store;
 pub use test_store::TestStore;
+pub use tracked::Tracked;

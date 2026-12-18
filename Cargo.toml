@@ -1,6 +1,6 @@
 [package]
 name = "tca-rs"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 authors = ["Nikita Patskov <patskovn@gmail.com>"]
 description = "The Composable Architecture (TCA, for short) is a library for building applications in a consistent and understandable way, with composition, testing, and ergonomics in mind."
@@ -22,8 +22,10 @@ name = "tca"
 log = "0.4.22"
 parking_lot = "0.12.3"
 # Deliberately not `features = ["full"]`: the library needs the reducer loop
-# (`rt`), channels (`sync`) and `select!` (`macros`), and nothing else. `full`
-# would pull fs/net/process/signal onto every consumer.
+# (`rt`) and channels (`sync`), and nothing else. `full` would pull
+# fs/net/process/signal onto every consumer. `macros` is no longer used by
+# the library itself; it stays so that an application which got it through
+# this crate still builds.
 tokio = { version = "1.39.2", features = ["rt", "sync", "macros"] }
 
 [dev-dependencies]
@@ -31,8 +33,14 @@ anyhow = "1.0.86"
 # Only for the stream in `Effect::run`'s example.
 futures = "0.3.30"
 criterion = { version = "0.5", features = ["html_reports", "async_tokio"] }
-tokio = { version = "1.39.2", features = ["rt-multi-thread", "macros", "time"] }
+# `net` is there for its I/O driver: the benchmarks that run a store on a
+# runtime "as in an application" need one for the runtime to poll.
+tokio = { version = "1.39.2", features = ["rt-multi-thread", "macros", "time", "net"] }
 
 [[bench]]
 name = "benchmark"
+harness = false
+
+[[bench]]
+name = "workloads"
 harness = false

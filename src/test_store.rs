@@ -291,6 +291,7 @@ where
         // A stack, so merged effects are pushed backwards to come off in order.
         let mut walk = vec![(effect, tags)];
         while let Some((effect, tags)) = walk.pop() {
+            let tags = Tags::under(effect.tags, tags);
             match effect.value {
                 EffectValue::None => {}
                 EffectValue::Send(action) => steps.push(Step::Reduce(Sent { action, tags })),
@@ -300,9 +301,6 @@ where
                         .rev()
                         .map(|effect| (effect, tags.clone())),
                 ),
-                EffectValue::Cancellable { inner, id } => {
-                    walk.push((*inner, Tags::with(id, tags)));
-                }
                 EffectValue::Cancel(id) => steps.push(Step::Cancel(id)),
                 EffectValue::Async(job) => {
                     let sent = sent_on_starting(job);

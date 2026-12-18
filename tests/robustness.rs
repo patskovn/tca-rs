@@ -937,25 +937,38 @@ async fn a_new_observer_is_not_woken_for_the_past() {
     assert!(woken.is_pending(), "woken with nothing new to see");
 }
 
-/// A long queue is worked through in turns. Observers are told, and other
-/// tasks let in, after the first few actions rather than after the last:
-/// on a runtime with one thread nothing else could run until then.
+/// A reducer that takes its time: long enough that a queue of them cannot be
+/// worked through in one turn.
+fn slow_counter() -> impl Reducer<State = u32, Action = ()> + Send + Sync {
+    tca::reducer_fn(|count: &mut u32, _: ()| {
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_micros(20) {
+            std::hint::spin_loop();
+        }
+        *count += 1;
+        Effect::none()
+    })
+}
+
+/// A long queue is worked through in turns of bounded time. Observers are
+/// told, and other tasks let in, well before the last action: on a runtime
+/// with one thread nothing else could run until then.
 #[tokio::test]
 async fn a_long_queue_does_not_keep_everything_else_waiting() {
-    let store = Store::new(ordered::Feature, ordered::State::default());
+    let store = Store::new(slow_counter(), 0);
     let mut changes = store.observe();
     for _ in 0..1000 {
-        store.send(ordered::Action::Bump);
+        store.send(());
     }
 
     changes.changed().await.expect("the store is running");
-    let reduced_when_first_told = store.state().count;
+    let reduced_when_first_told = *store.state();
     assert!(
         (1..=100).contains(&reduced_when_first_told),
         "first told with {reduced_when_first_told} of 1000 actions reduced"
     );
 
-    assert!(settles(&store, |s| s.count == 1000).await);
+    assert!(settles(&store, |count| *count == 1000).await);
     assert_eq!(*changes.borrow(), 1000, "the last actions went untold");
 }
 

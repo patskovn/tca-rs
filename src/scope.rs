@@ -185,12 +185,19 @@ where
         // A delegate emitted synchronously by the child: handle it in this same
         // pass rather than letting it round-trip through the store. Async
         // delegates still take the long way round.
-        if let EffectValue::Send(emitted) = effect.value {
-            return Ok(match self.delegate.extract(emitted) {
-                Ok(delegated) => (self.handler)(state, delegated),
-                Err(other) => Effect::send(self.inner.case.embed(other)),
-            });
-        }
+        let effect = match effect {
+            Effect {
+                value: EffectValue::Send(emitted),
+                tags: None,
+            } => {
+                return Ok(match self.delegate.extract(emitted) {
+                    Ok(delegated) => (self.handler)(state, delegated),
+                    Err(other) => Effect::send(self.inner.case.embed(other)),
+                });
+            }
+            // Anything else, a tagged send included, goes the long way.
+            effect => effect,
+        };
 
         Ok(effect.map(self.inner.case.embed_fn()))
     }

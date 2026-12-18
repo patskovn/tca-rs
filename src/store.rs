@@ -1,12 +1,13 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
 use crate::action_sender::ActionSender;
 use crate::change_observer::ChangeObserver;
-use crate::engine::Engine;
+use crate::engine::{Check, Engine, Watch};
 use crate::reducer::Reducer;
 use crate::state_provider::{BorrowedState, StateProvider};
 
@@ -37,11 +38,26 @@ use crate::state_provider::{BorrowedState, StateProvider};
 /// }
 /// ```
 ///
+/// # Watching part of the state
+///
+/// [`observe`](Store::observe) tells of every action. A view that draws one
+/// part of the state wants to hear only when that part changes, which is what
+/// [`observe_map`](Store::observe_map) is for:
+///
+/// ```rust ignore
+/// let mut unread = store.observe_map(|s| s.inbox.unread);
+/// while unread.changed().await.is_ok() {
+///     badge.set(*unread.borrow_and_update());
+/// }
+/// ```
+///
 /// # Lifetime
 ///
 /// `Store` is a cheap handle: cloning and scoping both just share the engine.
 /// The engine runs until every handle derived from it — root, clones, and
-/// scoped children alike — has been dropped, or until it quits.
+/// scoped children alike — has been dropped, or until it quits. What
+/// [`observe`](Store::observe) and [`observe_map`](Store::observe_map) return
+/// are not handles: they do not keep it running, and are told when it stops.
 ///
 /// An effect that holds a handle keeps the engine running for as long as the
 /// effect does. Effects are given a sender for exactly this reason: use that
@@ -65,6 +81,27 @@ where
     State: Send + Sync + 'static,
 {
     inner: Arc<dyn Inner<State, Action>>,
+    /// Shared by every handle on the engine: the root, its clones, and the
+    /// stores scoped from them.
+    running: Arc<Running>,
+}
+
+/// What keeps the engine running. Dropped with the last handle on it, which
+/// stops it.
+///
+/// It is held beside `inner` rather than within it, because `inner` is not
+/// only held by handles. A projection being watched holds the scoped store it
+/// reads through, and the engine holds the projection, so if `inner` were
+/// what kept the engine running, watching a scoped store once would keep it
+/// running for ever.
+struct Running {
+    run_loop: AbortHandle,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.run_loop.abort();
+    }
 }
 
 /// What a store is underneath: the engine itself, or a view onto a parent.
@@ -72,19 +109,13 @@ trait Inner<State, Action>: Send + Sync {
     fn state(&self) -> BorrowedState<'_, State>;
     fn send(&self, action: Action);
     fn observe(&self) -> watch::Receiver<u64>;
+    /// Has the engine watch this store's state with `check`.
+    fn watch(self: Arc<Self>, check: Check<State>);
 }
 
-/// The store the engine was started for. Dropped when the last handle
-/// derived from it is, which stops the engine.
+/// The store the engine was started for.
 struct Root<State, Action: Send + 'static> {
     engine: Arc<Engine<State, Action>>,
-    run_loop: AbortHandle,
-}
-
-impl<State, Action: Send + 'static> Drop for Root<State, Action> {
-    fn drop(&mut self) {
-        self.run_loop.abort();
-    }
 }
 
 impl<State, Action> Inner<State, Action> for Root<State, Action>
@@ -103,19 +134,19 @@ where
     fn observe(&self) -> watch::Receiver<u64> {
         self.engine.observe()
     }
+
+    fn watch(self: Arc<Self>, check: Check<State>) {
+        self.engine.watch(check);
+    }
 }
 
 /// A view onto part of a parent store.
-///
-/// Holding the parent keeps the engine running: without that, dropping the
-/// root would stop it while children were still sending into it, and their
-/// actions would vanish silently.
 struct Scoped<ParentState, ParentAction, ToState, ToAction, ChildAction>
 where
     ParentAction: Send + 'static,
     ParentState: Send + Sync + 'static,
 {
-    parent: Store<ParentState, ParentAction>,
+    parent: Arc<dyn Inner<ParentState, ParentAction>>,
     to_state: ToState,
     to_action: ToAction,
     _child: PhantomData<fn(ChildAction)>,
@@ -127,8 +158,10 @@ impl<ParentState, ParentAction, ToState, ToAction, ChildState, ChildAction>
 where
     ParentAction: Send + 'static,
     ParentState: Send + Sync + 'static,
-    ToState: Fn(&ParentState) -> &ChildState + Send + Sync,
-    ToAction: Fn(ChildAction) -> ParentAction + Send + Sync,
+    ToState: Fn(&ParentState) -> &ChildState + Send + Sync + 'static,
+    ToAction: Fn(ChildAction) -> ParentAction + Send + Sync + 'static,
+    ChildState: 'static,
+    ChildAction: 'static,
 {
     fn state(&self) -> BorrowedState<'_, ChildState> {
         BorrowedState::map(self.parent.state(), &self.to_state)
@@ -141,6 +174,15 @@ where
     fn observe(&self) -> watch::Receiver<u64> {
         self.parent.observe()
     }
+
+    fn watch(self: Arc<Self>, check: Check<ChildState>) {
+        let parent = self.parent.clone();
+        parent.watch(Box::new(Through {
+            to_state: part(move |state: &ParentState| Some((self.to_state)(state))),
+            check,
+            state: PhantomData,
+        }));
+    }
 }
 
 /// A view onto part of a parent store that may not be there: what
@@ -150,7 +192,7 @@ where
     ParentAction: Send + 'static,
     ParentState: Send + Sync + 'static,
 {
-    parent: Store<ParentState, ParentAction>,
+    parent: Arc<dyn Inner<ParentState, ParentAction>>,
     to_state: ToState,
     to_action: ToAction,
     _child: PhantomData<fn(ChildAction)>,
@@ -162,8 +204,10 @@ impl<ParentState, ParentAction, ToState, ToAction, ChildState, ChildAction>
 where
     ParentAction: Send + 'static,
     ParentState: Send + Sync + 'static,
-    ToState: Fn(&ParentState) -> Option<&ChildState> + Send + Sync,
-    ToAction: Fn(ChildAction) -> ParentAction + Send + Sync,
+    ToState: Fn(&ParentState) -> Option<&ChildState> + Send + Sync + 'static,
+    ToAction: Fn(ChildAction) -> ParentAction + Send + Sync + 'static,
+    ChildState: 'static,
+    ChildAction: 'static,
 {
     fn state(&self) -> BorrowedState<'_, ChildState> {
         // Inside the closure this cannot fail: `scope_if_some` found the
@@ -183,6 +227,77 @@ where
     fn observe(&self) -> watch::Receiver<u64> {
         self.parent.observe()
     }
+
+    fn watch(self: Arc<Self>, check: Check<ChildState>) {
+        let parent = self.parent.clone();
+        // While the state is away there is nothing to compare, and nothing
+        // to tell: the watcher waits for it to come back.
+        parent.watch(Box::new(Through {
+            to_state: part(move |state: &ParentState| (self.to_state)(state)),
+            check,
+            state: PhantomData,
+        }));
+    }
+}
+
+/// A scoped store's watch, as its parent sees it: the child's check, shown
+/// the child's part of the parent's state.
+struct Through<ToState, ParentState, ChildState> {
+    to_state: ToState,
+    check: Check<ChildState>,
+    state: PhantomData<fn(&ParentState)>,
+}
+
+impl<ToState, ParentState, ChildState> Watch<ParentState>
+    for Through<ToState, ParentState, ChildState>
+where
+    ToState: Fn(&ParentState) -> Option<&ChildState> + Send,
+{
+    /// Asked of the check itself, never by way of the state: it must be let
+    /// go of even if its part of the state is no longer there to be shown.
+    fn gone(&self) -> bool {
+        self.check.gone()
+    }
+
+    fn look(&mut self, state: &ParentState) {
+        if let Some(state) = (self.to_state)(state) {
+            self.check.look(state);
+        }
+    }
+}
+
+/// Says of a closure that what it returns is borrowed from what it is given,
+/// which the compiler does not work out for itself.
+fn part<ParentState, ChildState, ToState>(to_state: ToState) -> ToState
+where
+    ToState: Fn(&ParentState) -> Option<&ChildState>,
+{
+    to_state
+}
+
+/// What [`Store::observe_map`] has the engine watch.
+struct Projected<Project, T> {
+    project: Project,
+    last: T,
+    changed: watch::Sender<T>,
+}
+
+impl<State, Project, T> Watch<State> for Projected<Project, T>
+where
+    Project: Fn(&State) -> T + Send,
+    T: Clone + PartialEq + Send + Sync,
+{
+    fn gone(&self) -> bool {
+        self.changed.is_closed()
+    }
+
+    fn look(&mut self, state: &State) {
+        let now = (self.project)(state);
+        if now != self.last {
+            self.last = now.clone();
+            self.changed.send_replace(now);
+        }
+    }
 }
 
 impl<State, Action> Store<State, Action>
@@ -193,14 +308,48 @@ where
     /// Creates a root store driven by `reducer`.
     ///
     /// Must be called from within a Tokio runtime: the reducer loop is spawned
-    /// immediately.
+    /// immediately. Where there is none to be within, as on the main thread of
+    /// a GUI, use [`new_on`](Store::new_on).
+    ///
+    /// # Panics
+    ///
+    /// If called from outside a Tokio runtime.
     pub fn new<R>(reducer: R, state: State) -> Self
     where
         R: Reducer<State = State, Action = Action> + Send + Sync + 'static,
     {
-        let (engine, run_loop) = Engine::start(reducer, state);
+        Self::new_on(&Handle::current(), reducer, state)
+    }
+
+    /// Creates a root store driven by `reducer`, running on `runtime`.
+    ///
+    /// The store's loop and every effect it starts run there, whichever
+    /// thread this is called from and whichever threads the store is later
+    /// used from. That is what an application wants whose main thread
+    /// belongs to something other than Tokio:
+    ///
+    /// ```rust
+    /// # use tca::{Effect, Store, reducer_fn};
+    /// let runtime = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+    /// // No `runtime.enter()`, and no `block_on`.
+    /// let store = Store::new_on(
+    ///     runtime.handle(),
+    ///     reducer_fn(|count: &mut u32, by: u32| {
+    ///         *count += by;
+    ///         Effect::none()
+    ///     }),
+    ///     0,
+    /// );
+    /// store.send(1);
+    /// ```
+    pub fn new_on<R>(runtime: &Handle, reducer: R, state: State) -> Self
+    where
+        R: Reducer<State = State, Action = Action> + Send + Sync + 'static,
+    {
+        let (engine, run_loop) = Engine::start(runtime, reducer, state);
         Self {
-            inner: Arc::new(Root { engine, run_loop }),
+            inner: Arc::new(Root { engine }),
+            running: Arc::new(Running { run_loop }),
         }
     }
 
@@ -226,6 +375,90 @@ where
         self.inner.observe()
     }
 
+    /// Watches one part of the state, and tells of it only when it changes.
+    ///
+    /// `project` works a value out of the state: a field, a count, a small
+    /// view model. The receiver holds the latest one, and its
+    /// [`changed`](watch::Receiver::changed) resolves when an action has left
+    /// the value different from what it was, not for every action as
+    /// [`observe`](Store::observe) does. So a view is woken for the actions
+    /// that matter to it, and can draw from the value without reading the
+    /// store:
+    ///
+    /// ```rust
+    /// # use tca::{Effect, Store, reducer_fn};
+    /// # #[derive(Default)]
+    /// # struct State { unread: u32, drafts: u32 }
+    /// # enum Action { Received, Drafted }
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// # let store = Store::new(
+    /// #     reducer_fn(|state: &mut State, action: Action| {
+    /// #         match action {
+    /// #             Action::Received => state.unread += 1,
+    /// #             Action::Drafted => state.drafts += 1,
+    /// #         }
+    /// #         Effect::none()
+    /// #     }),
+    /// #     State::default(),
+    /// # );
+    /// let mut unread = store.observe_map(|state: &State| state.unread);
+    ///
+    /// store.send(Action::Drafted); // not told: `unread` is as it was
+    /// store.send(Action::Received);
+    ///
+    /// unread.changed().await.unwrap();
+    /// assert_eq!(*unread.borrow_and_update(), 1);
+    /// # }
+    /// ```
+    ///
+    /// On a scoped store, `project` is given the child's state.
+    ///
+    /// # What it costs
+    ///
+    /// `project` runs on the store's own task each time observers are told:
+    /// after an action sent on its own, and at the start and end of a run of
+    /// them. It is compared with the last value, and only cloned when it
+    /// differs. So keep it cheap, and keep what it returns small. To watch a
+    /// large part of the state, such as a list, wrap that part in
+    /// [`Tracked`](crate::Tracked) and project its
+    /// [`revision`](crate::Tracked::revision) rather than cloning and
+    /// comparing the list for every action.
+    ///
+    /// `project` is called with the state locked, so it must not use the
+    /// store. If it panics the store stops, as it does when a reducer panics.
+    ///
+    /// On a store derived with [`scope`](Store::scope), the same goes for
+    /// the function that finds the child's state, which is called first. One
+    /// that panics when its state is absent is safe to watch through only
+    /// for as long as the state is there: drop the receiver before the
+    /// action that removes it, or derive the store with
+    /// [`scope_if_some`](Store::scope_if_some), whose watchers wait out an
+    /// absence and are told again when the state is back.
+    ///
+    /// # When the store stops
+    ///
+    /// The channel closes, as that of [`observe`](Store::observe) does. Like
+    /// it, the receiver does not keep the store running.
+    pub fn observe_map<T>(
+        &self,
+        project: impl Fn(&State) -> T + Send + 'static,
+    ) -> watch::Receiver<T>
+    where
+        T: Clone + PartialEq + Send + Sync + 'static,
+    {
+        let last = project(&self.state());
+        let (changed, changes) = watch::channel(last.clone());
+        // The engine looks once as it starts watching, so a change made
+        // since `last` was read is told of rather than missed.
+        self.inner.clone().watch(Box::new(Projected {
+            project,
+            last,
+            changed,
+        }));
+        changes
+    }
+
     /// Derives a store over a child's state and actions.
     pub fn scope<ChildState, ChildAction>(
         &self,
@@ -238,11 +471,12 @@ where
     {
         Store {
             inner: Arc::new(Scoped {
-                parent: self.clone(),
+                parent: self.inner.clone(),
                 to_state: state,
                 to_action: action,
                 _child: PhantomData,
             }),
+            running: self.running.clone(),
         }
     }
 
@@ -284,11 +518,12 @@ where
 
         let child = Store {
             inner: Arc::new(ScopedIfSome {
-                parent: self.clone(),
+                parent: self.inner.clone(),
                 to_state: state,
                 to_action: action,
                 _child: PhantomData,
             }),
+            running: self.running.clone(),
         };
 
         let result = body(child);
@@ -306,6 +541,7 @@ where
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
+            running: self.running.clone(),
         }
     }
 }

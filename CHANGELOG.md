@@ -1,5 +1,130 @@
 # Changelog
 
+## 0.4.0 — unreleased
+
+Two things: what a store needs to drive a GUI rather than a terminal, and a
+second pass over what it costs, this time under the load an application
+gives it rather than one cost at a time.
+
+Nothing public was removed. Code written against 0.3.0 compiles as it is.
+Some behaviour did change, listed under "Behaviour to know about".
+
+### Added
+
+- **`Store::observe_map`**: watch one part of the state, and be told only
+  when it changes. The store works the value out after each action and wakes
+  an observer only if its value moved, so an action costs the wake-up of the
+  views it concerns, however many views there are. On a scoped store the
+  projection is given the child's state.
+- **`Tracked<T>`**: a part of the state with a revision that moves whenever
+  it is borrowed mutably. It makes "has this list changed?" a comparison of
+  two numbers, which is what `observe_map` needs to watch something too big
+  to clone and compare after every action.
+- **`ForEach`**: runs a child reducer on whichever element of a collection
+  an action names, with `on_delegate` as `Scope` has it. The collection can
+  be anything a lookup by id can be written for.
+- **`case!` for cases with several fields**: `case!(Action::Row(id, action))`
+  and `case!(Action::Moved { from, to })` are paths to a tuple of the fields.
+- **`Store::new_on`**: starts a store on a runtime from outside it, for an
+  application whose main thread is not Tokio's.
+- `tests/allocations.rs` counts what the store allocates on each path and
+  fails if a path starts allocating more. `benches/workloads.rs` measures the
+  store as something grows: views watching, effects in flight, the rate one
+  effect sends at, the runtime it is on.
+
+### Faster
+
+| Benchmark | Before | After | |
+|---|---|---|---|
+| An effect sending 10 000 actions, multi-threaded runtime with drivers | 7.45 ms | 198 µs | 38× |
+| 1000 actions in a burst, the same runtime | 659 µs | 37.0 µs | 18× |
+| 100 000 actions in a burst, the same runtime | 76.6 ms | 9.54 ms | 8.0× |
+| 1000 actions in a burst, one thread, with drivers | 47.0 µs | 16.0 µs | 2.9× |
+| 1000 plain actions in a burst, store on another thread | 73.3 µs | 36.8 µs | 2.0× |
+| 1000 cancellable effects finishing, 1000 more registered | 517 µs | 352 µs | 1.5× |
+| 1000 actions in a burst, one thread, no drivers | 22.1 µs | 15.6 µs | 1.4× |
+| 1000 plain actions in a burst | 24.9 µs | 17.9 µs | 1.4× |
+| 1000 searches, each cancelling the one before | 250 µs | 183 µs | 1.4× |
+| An effect sending 10 000 actions, one thread | 246 µs | 185 µs | 1.3× |
+| 1000 round trips through an async effect | 157 µs | 120 µs | 1.3× |
+| The same, cancellable | 251 µs | 196 µs | 1.3× |
+| 1000 async effects started two scopes down | 194 µs | 159 µs | 1.2× |
+| 1000 nested dispatches, three levels | 52.0 µs | 45.1 µs | 1.2× |
+| 1000 actions one at a time, each waited for | 130 µs | 119 µs | 1.1× |
+| The same, store on another thread | 5.25 ms | 5.22 ms | same |
+| One action fanning out into 1000 sends | 5.73 µs | 5.68 µs | same |
+| Routing an action to the last of sixteen siblings | 108 ns | 113 ns | same |
+
+And what only `observe_map` could change, 1000 actions one at a time with each
+view drawing one part of the state:
+
+| Views | `observe` | `observe_map` | |
+|---|---|---|---|
+| 1 | 148 µs | 183 µs | 0.8× |
+| 10 | 633 µs | 196 µs | 3.2× |
+| 100 | 4.95 ms | 329 µs | 15× |
+
+Measured on an Apple-silicon laptop, old and new run alternately, the best of
+two rounds each. Timings on it move by a few percent from run to run, and
+the smallest differences in the table are within that.
+
+Where the gains came from:
+
+- **A turn is bounded by time, not by a count.** The loop used to make way
+  for other tasks, and tell observers, every sixteen actions. For quick
+  reducers that is every few hundred nanoseconds, and making way costs more
+  than that: on a runtime with drivers it polls them, and each notification
+  wakes the thread that is watching. A turn now runs until the queue is
+  empty or 100 µs have passed. This is most of the difference on a
+  multi-threaded runtime.
+- **Effects that have ended are no longer waited for.** They were kept in a
+  `JoinSet`, which the loop polled on every turn and which woke it once for
+  each effect that ended. They are now kept in a list that is cleared of
+  ended ones each time it doubles. The loop waits on one thing, its queue.
+- **A cancellation id is hashed once**, when it is made, rather than through
+  a `dyn Hasher` each time it is looked up; and the one effect an id usually
+  has is kept in place rather than in a list of its own.
+- **`cancellable` no longer boxes the effect it tags.** The ids are kept
+  beside the effect. A cancellable effect is six allocations where it was
+  seven; an effect that cannot be cancelled is three, and an action that
+  starts nothing is none, as before.
+- **`observe_map`** is itself the gain for a window of many views: with
+  `observe` every action wakes every view.
+
+### Behaviour to know about
+
+- **Notifications under load.** An action on its own is told of at once, as
+  before. A run of them used to be told of twice in every sixteen; it is now
+  told of at the first and at the end of each turn, and a turn lasts up to
+  100 µs. Every action is still followed by a notification, and the
+  generation still counts every action.
+- **Making way.** Other tasks on the store's thread used to be let in every
+  sixteen actions; now they are let in when a turn has run for 100 µs with
+  more still waiting.
+- **Effects that end quietly are forgotten later.** An effect whose work has
+  ended, and which has nothing left in the queue, used to be forgotten at
+  once. It is now forgotten when the list is next cleared. Nothing about
+  cancelling changes: an ended effect has nothing to cancel.
+- **`Effect::map` asks for `Clone` where it asked for `Copy`.** Everything
+  that was accepted still is.
+- **A store dropped before its loop first ran** is cleaned up like any
+  other. Nothing could be seen of this before; it matters now that watchers
+  hold on to scoped stores.
+
+### Not faster
+
+- Routing an action past a sibling that does not claim it costs about a
+  third of a nanosecond more than it did (108 ns to 113 ns past fifteen of
+  them). An `Effect` is as big as it was, but laid out differently.
+- Deriving a scoped store costs a nanosecond or so more (two of them, 18 ns
+  to 21 ns): a store is now two reference counts, one for what it reads and
+  sends through and one for keeping the loop running.
+- With a single view that every action concerns, `observe_map` is slower
+  than `observe`, by about 35 ns an action: the value is worked out, compared
+  and sent, where `observe` sends a number. It pays from the second view on.
+- A thousand actions on a multi-threaded runtime, each waited for, still
+  cost two thread wake-ups apiece: about 5 ms, as in 0.3.0.
+
 ## 0.3.0 — 2026-11-22
 
 A review of the engine for what happens when things go wrong, and for what
