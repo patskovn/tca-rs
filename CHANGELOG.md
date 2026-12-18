@@ -34,7 +34,9 @@ Some behaviour did change, listed under "Behaviour to know about".
   GUI wants, with reducers on the main thread and effects on a pool.
   Cancelling, quitting, dropping the last handle and a reducer's panic do
   there what they do on Tokio; the store ends its own tasks rather than
-  asking the executor to. `examples/gpui` runs a store on GPUI 0.3 this way.
+  asking the executor to. `examples/gpui` runs a store on GPUI 0.3 this way,
+  and `examples/gpui-counter` is a small application on top of it: a text
+  field, a counter and a button.
 - `tests/allocations.rs` counts what the store allocates on each path and
   fails if a path starts allocating more. `benches/workloads.rs` measures the
   store as something grows: views watching, effects in flight, the rate one

@@ -318,6 +318,13 @@ and the effects ran, and that a cancelled effect stays cancelled. An effect
 there is polled by the framework, so it waits on what the framework offers,
 its timers and its HTTP client, not on Tokio's.
 
+`examples/gpui-counter` is a small application built the same way: a text
+field, a counter and a button, with `gpui-component` for the controls. Its
+view has both halves of the glue, a task that redraws when the state changes
+and controls that send actions, and its tests drive the window through GPUI's
+test support. `typed.rs` there is how a text field and a reducer share a
+piece of text without the store undoing what was typed a moment ago.
+
 **On a Tokio runtime beside it.** If the effects are written against Tokio,
 with `reqwest` or `tokio::time`, keep a runtime for them. `Store::new_on`
 starts the store on one from anywhere:
