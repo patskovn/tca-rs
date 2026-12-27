@@ -1,13 +1,15 @@
 # Changelog
 
-## 0.4.0 — unreleased
+## 0.4.0 — 2026-12-27
 
 Two things: what a store needs to drive a GUI rather than a terminal, and a
 second pass over what it costs, this time under the load an application
 gives it rather than one cost at a time.
 
-Nothing public was removed. Code written against 0.3.0 compiles as it is.
-Some behaviour did change, listed under "Behaviour to know about".
+Nothing public was removed, and code written against 0.3.0 compiles as it
+is but for one type: `observe` and `observe_map` return an `Observer` where
+they returned Tokio's `watch::Receiver`. Some behaviour did change too, `send`
+above all. Both are under "Behaviour to know about".
 
 ### Added
 
@@ -43,7 +45,22 @@ Some behaviour did change, listed under "Behaviour to know about".
   there what they do on Tokio; the store ends its own tasks rather than
   asking the executor to. `examples/gpui` runs a store on GPUI 0.3 this way,
   and `examples/gpui-counter` is a small application on top of it: a text
-  field, a counter and a button.
+  field, a counter and a button. `examples/gpui-split` is two screens with
+  separate states in one window, each view woken only by its own.
+- **`Reader`**: `store.reader()` reads the state for a view and tells when
+  what it read has changed. Nothing says what the view depends on: reading
+  does. It notes each `Tracked` value read while the state is borrowed from
+  it, and `changed()` waits for one of them to be written, so a view is
+  woken by the fields it drew and by no others, with no projection to write
+  and nothing to clone and compare.
+- **`#[tca::state]`**: put above a state struct, it keeps every field in a
+  `Tracked`, which is what a `Reader` goes by. A field marked `#[untracked]`
+  is left as written. It is a macro of the new crate `tca-rs-macros`, which
+  `tca-rs` exports: depend on `tca-rs` alone.
+- **`Tracked` as the value it holds**: comparison with a bare value, `+=`
+  and its kin, indexing, iteration and `From`, so a reducer written for
+  plain fields reads the same once they are tracked. `get`, `set` (which
+  wakes no one when it changes nothing), `replace` and `take` beside them.
 - `tests/allocations.rs` counts what the store allocates on each path and
   fails if a path starts allocating more. `benches/workloads.rs` measures the
   store as something grows: views watching, effects in flight, the rate one
@@ -120,6 +137,23 @@ Where the gains came from:
   `observe` every action wakes every view.
 
 ### Behaviour to know about
+
+- **`send` reduces at once on the loop's thread.** Called where the store's
+  loop runs, `send` now reduces the action before it returns: the state read
+  back straight afterwards shows it, and observers have been told. That is
+  what a user interface needs, with the store on its main thread, to keep a
+  control and the state it shows in step. From any other thread, before the
+  loop has first run, while this thread holds what `state()` returned, and
+  from inside a reducer, the action is queued as before. Either way actions
+  are reduced one at a time, in the order they were sent.
+- **`observe` and `observe_map` return an `Observer`.** It wraps the Tokio
+  `watch` receiver they returned and has its methods: `changed`, `borrow`,
+  `borrow_and_update`, `has_changed`. Only code that names the type has to
+  change. It is there for the next point.
+- **Sending while holding a value borrowed from an observer panics.** With
+  `send` reducing at once, telling observers under that borrow would lock
+  the thread against itself for good. The panic says so, and the store goes
+  on; let the borrowed value go before sending.
 
 - **Cancelling reaches further.** With the fix above, cancelling an id also
   ends the effects started by actions the cancelled effect sent. A search

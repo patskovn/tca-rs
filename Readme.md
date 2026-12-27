@@ -346,6 +346,50 @@ and controls that send actions, and its tests drive the window through GPUI's
 test support. `typed.rs` there is how a text field and a reducer share a
 piece of text without the store undoing what was typed a moment ago.
 
+`examples/gpui-split` is two screens side by side, a counter and a list, each
+with its own state, actions, reducer and view, under one store. Each view
+gets a store scoped to its screen, reads the state through a `Reader`, and is
+woken only when something it drew changes.
+
+### Views that are woken by what they drew
+
+`observe_map` asks for a projection of what a view depends on. A `Reader`
+finds that out by watching what the view reads:
+
+```rust
+#[tca::state]
+#[derive(Debug, Default, Clone, PartialEq)]
+struct State {
+    count: i64,
+    names: Vec<String>,
+}
+
+let mut reader = store.reader();
+loop {
+    draw_counter(reader.state().count.get()); // `count` is noted as read
+    reader.changed().await?;                  // `count` was written
+}
+```
+
+`#[tca::state]` keeps every field in a `Tracked`, and a reducer goes on using
+them as the values they hold: `state.count += 1`, `state.names.push(name)`.
+The reader notes each tracked field read while the state is borrowed from it,
+and `changed()` returns when one of them is written. An action that pushes a
+name does not wake the view above. Mark a field `#[untracked]` to leave it as
+it is written; nothing is woken by a change to it.
+
+### Sending from a view
+
+On the thread the store's loop runs on, `send` reduces the action before it
+returns. A control can send and read the state back in the same breath, which
+is what keeps a text field and the text in the state from drifting apart.
+From any other thread, and from inside a reducer, the action is queued and
+reduced in its turn.
+
+Let go of anything borrowed from an observer before sending: observers are
+told during the send, and telling them under that borrow would lock the thread
+against itself, so `send` panics there instead.
+
 **On a Tokio runtime beside it.** If the effects are written against Tokio,
 with `reqwest` or `tokio::time`, keep a runtime for them. `Store::new_on`
 starts the store on one from anywhere:
@@ -356,8 +400,8 @@ let store = tca::Store::new_on(runtime.handle(), Feature::new(dependencies), Sta
 ```
 
 Either way `send`, `state` and `scope` work from any thread. What `observe`
-and `observe_map` return are Tokio `watch` receivers, which any executor can
-wait on, the UI framework's included. So a view holds a receiver for the part
+and `observe_map` return is an `Observer`, a Tokio `watch` receiver, which any
+executor can wait on, the UI framework's included. So a view holds a receiver for the part
 of the state it draws, waits on it in a task of the framework's, and asks to
 be redrawn when it changes.
 
