@@ -9,7 +9,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use tca::{Effect, Reducer, Store, Tracked, reducer_fn};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 
 /// How long to wait for something that should happen at once. Only ever
 /// waited out in full by a failing test.
@@ -85,7 +85,7 @@ async fn settle() {
     }
 }
 
-async fn next<T: Clone>(changes: &mut watch::Receiver<T>) -> Option<T> {
+async fn next<T: Clone>(changes: &mut tca::Observer<T>) -> Option<T> {
     tokio::time::timeout(PATIENCE, changes.changed())
         .await
         .expect("nothing was told")
@@ -93,7 +93,7 @@ async fn next<T: Clone>(changes: &mut watch::Receiver<T>) -> Option<T> {
     Some(changes.borrow_and_update().clone())
 }
 
-async fn closes<T>(changes: &mut watch::Receiver<T>) -> bool {
+async fn closes<T>(changes: &mut tca::Observer<T>) -> bool {
     let closed = async { while changes.changed().await.is_ok() {} };
     tokio::time::timeout(PATIENCE, closed).await.is_ok()
 }
@@ -689,7 +689,7 @@ fn an_observer_that_starts_mid_stream_does_not_miss_the_end() {
             }
         });
 
-        let mut late: Vec<watch::Receiver<u32>> = Vec::new();
+        let mut late: Vec<tca::Observer<u32>> = Vec::new();
         while !sender.is_finished() {
             late.push(store.observe_map(|count: &u32| *count));
             std::thread::yield_now();

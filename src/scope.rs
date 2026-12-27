@@ -1,6 +1,7 @@
 use crate::case_path::CasePath;
 use crate::effect::EffectValue;
-use crate::key_path::KeyPath;
+use crate::key_path::{ChildMut, ChildPath};
+use crate::tracked::Tracked;
 use crate::{Effect, Reducer};
 
 /// How to reach a child's state from its parent's.
@@ -14,6 +15,9 @@ use crate::{Effect, Reducer};
 /// pointers cost nothing and coerce cleanly.
 enum Projection<ParentState, ChildState> {
     Always(fn(&mut ParentState) -> &mut ChildState),
+    /// The child is reached through its `Tracked` without that counting as
+    /// a write to it: what the child's reducer goes on to write does.
+    Tracked(fn(&mut ParentState) -> &mut Tracked<ChildState>),
     Optional(fn(&mut ParentState) -> Option<&mut ChildState>),
 }
 
@@ -21,6 +25,7 @@ impl<ParentState, ChildState> Projection<ParentState, ChildState> {
     fn project<'a>(&self, state: &'a mut ParentState) -> Option<&'a mut ChildState> {
         match self {
             Self::Always(f) => Some(f(state)),
+            Self::Tracked(f) => Some(f(state).pass_through()),
             Self::Optional(f) => f(state),
         }
     }
@@ -69,12 +74,29 @@ where
     ///
     /// The same pair of paths derives the child's store:
     /// [`Store::scope_at`](crate::Store::scope_at).
+    ///
+    /// The path may be to the child's state held in a
+    /// [`Tracked`](crate::Tracked), `KeyPath<Parent, Tracked<Child>>`, as
+    /// every field of a [`state`](macro@crate::state) is. The child's
+    /// reducer is given its state as ever.
+    ///
+    /// Handing the child an action moves the `Tracked`'s revision, and does
+    /// not count as writing it for a [`Reader`](crate::Reader): what the
+    /// child's reducer writes of its own tracked fields does. So keep a
+    /// child's fields tracked, which a `state` does.
     pub fn at(
-        path: KeyPath<ParentState, R::State>,
+        path: impl ChildPath<ParentState, R::State>,
         case: CasePath<ParentAction, R::Action>,
         child: R,
     ) -> Self {
-        Self::new(path.get_mut_fn(), case, child)
+        Self {
+            projection: match path.child_mut() {
+                ChildMut::Plain(to_child) => Projection::Always(to_child),
+                ChildMut::Tracked(to_child) => Projection::Tracked(to_child),
+            },
+            case,
+            child,
+        }
     }
 
     /// Scopes to child state that may be absent — an `Option` field, or one
@@ -285,21 +307,25 @@ mod test {
     }
 
     fn parent() -> impl Reducer<State = State, Action = Action> {
-        Scope::new(|s: &mut State| &mut s.child, case!(Action::Child), child::Feature)
-            .on_delegate(case!(child::Action::Delegated), |state: &mut State, d| {
-                match d {
-                    child::Delegated::ReachedLimit => state.limit_hits += 1,
-                    child::Delegated::Unhandled(c) => state.keys.push(c),
-                }
-                Effect::none()
-            })
-            .or_else(|state: &mut State, action| {
-                match action {
-                    Action::Local => state.local += 1,
-                    Action::Child(_) => unreachable!("claimed by the scope"),
-                }
-                Effect::none()
-            })
+        Scope::new(
+            |s: &mut State| &mut s.child,
+            case!(Action::Child),
+            child::Feature,
+        )
+        .on_delegate(case!(child::Action::Delegated), |state: &mut State, d| {
+            match d {
+                child::Delegated::ReachedLimit => state.limit_hits += 1,
+                child::Delegated::Unhandled(c) => state.keys.push(c),
+            }
+            Effect::none()
+        })
+        .or_else(|state: &mut State, action| {
+            match action {
+                Action::Local => state.local += 1,
+                Action::Child(_) => unreachable!("claimed by the scope"),
+            }
+            Effect::none()
+        })
     }
 
     #[test]

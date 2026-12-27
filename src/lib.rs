@@ -56,6 +56,9 @@ mod engine;
 mod executor;
 mod for_each;
 mod key_path;
+mod observer;
+mod reader;
+mod recording;
 mod reducer;
 mod scope;
 mod state_provider;
@@ -70,10 +73,60 @@ pub use change_observer::ChangeObserver;
 pub use effect::Effect;
 pub use executor::{Executor, Task};
 pub use for_each::{ForEach, ForEachWithDelegate};
-pub use key_path::KeyPath;
+pub use key_path::{ChildMut, ChildPath, KeyPath};
+pub use observer::{Borrowed, Observer, RecvError};
+pub use reader::{Reader, Reading};
 pub use reducer::{Combine, Reducer, ReducerExt, ReducerFn, reducer_fn};
 pub use scope::{Scope, ScopeWithDelegate};
 pub use state_provider::{BorrowedState, StateProvider};
 pub use store::Store;
 pub use test_store::TestStore;
 pub use tracked::Tracked;
+
+/// Keeps every field of a state struct in a [`Tracked`], so that a
+/// [`Reader`] can tell which of them a view read and which a reducer wrote.
+///
+/// ```rust
+/// # use tca::Tracked;
+/// #[tca::state]
+/// #[derive(Debug, Default, Clone, PartialEq)]
+/// struct State {
+///     count: i64,
+///     names: Vec<String>,
+/// }
+///
+/// let mut state = State::default();
+/// state.count += 1;
+/// state.names.push("a".into());
+/// assert_eq!(state.count, 1);
+///
+/// let _: &Tracked<i64> = &state.count;
+/// ```
+///
+/// Put it above the derives: they are then derived for the fields as it
+/// leaves them.
+///
+/// # Using the fields
+///
+/// A `Tracked` is used as the value it holds, for the most part: methods,
+/// indexing, `+=`, `==` with a bare value, `for` loops. Where the value
+/// itself is wanted, write `*state.count`, or `state.count.get()` for a
+/// copy. To build the struct field by field, give each as
+/// `value.into()`.
+///
+/// Write `state.count.set(value)` where the value may already be what it
+/// is set to: unlike an assignment, it wakes no one when it changes
+/// nothing.
+///
+/// # Leaving a field out
+///
+/// A field marked `#[untracked]` is left as it is written. Nothing is
+/// woken by a change to it. A field written as a `Tracked` is left alone
+/// too.
+///
+/// # Children
+///
+/// A child feature's state is a field like any other, and so is tracked.
+/// [`path!`] to it gives [`Scope::at`] and [`Store::scope_at`] what they
+/// take: both see through the `Tracked` to the child's own state.
+pub use tca_rs_macros::state;

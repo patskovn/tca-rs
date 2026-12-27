@@ -87,10 +87,13 @@ where
     }
 }
 
-/// What the loop starts its effects with.
+/// What a store starts its effects with.
+#[derive(Clone)]
 pub(crate) enum Spawner {
-    /// The runtime the loop is itself running on.
-    Tokio,
+    /// The runtime the loop is running on. By its handle, because an effect
+    /// may be started from a thread that is not one of the runtime's: the
+    /// one that sent the action, when the action is reduced as it is sent.
+    Tokio(tokio::runtime::Handle),
     Other(Arc<dyn Executor>),
 }
 
@@ -104,7 +107,7 @@ impl Spawner {
         Work: Future<Output = ()> + Send + Unpin + 'static,
     {
         match self {
-            Self::Tokio => Started::Tokio(tokio::spawn(work)),
+            Self::Tokio(runtime) => Started::Tokio(runtime.spawn(work)),
             Self::Other(executor) => {
                 let (task, switch) = switched(work);
                 executor.spawn(task);
@@ -117,7 +120,7 @@ impl Spawner {
     pub(crate) async fn make_way(&self) {
         match self {
             // Tokio's own, which also lets the runtime look at its drivers.
-            Self::Tokio => tokio::task::yield_now().await,
+            Self::Tokio(_) => tokio::task::yield_now().await,
             Self::Other(_) => MakeWay { made: false }.await,
         }
     }
@@ -512,7 +515,7 @@ mod test {
         let waker = Waker::from(woken.clone());
         let mut cx = Context::from_waker(&waker);
         let spawner = Spawner::Other(Arc::new(|_task: Task| {}));
-        let mut making_way = Box::pin(spawner.make_way());
+        let mut making_way = std::pin::pin!(spawner.make_way());
 
         assert!(making_way.as_mut().poll(&mut cx).is_pending());
         assert_eq!(woken.0.load(Ordering::Relaxed), 1);

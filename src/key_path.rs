@@ -1,3 +1,5 @@
+use crate::tracked::Tracked;
+
 /// A path to one part of a value: it can borrow the part out of the whole,
 /// shared or mutably.
 ///
@@ -73,6 +75,57 @@ impl<Root, Value> Copy for KeyPath<Root, Value> {}
 impl<Root, Value> std::fmt::Debug for KeyPath<Root, Value> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("KeyPath")
+    }
+}
+
+/// A key path to a child's state, as [`Scope::at`](crate::Scope::at) and
+/// [`Store::scope_at`](crate::Store::scope_at) take one.
+///
+/// There are two: a path to the child's state itself, and a path to the
+/// child's state held in a [`Tracked`], as every field of a
+/// [`state`](macro@crate::state) is. Both give a reducer and a store for
+/// the child's own state type: the `Tracked` is seen through.
+///
+/// It cannot be implemented outside this crate.
+pub trait ChildPath<Parent, Child>: sealed::Sealed + Copy + Send + Sync + 'static {
+    /// Borrows the child's state out of its parent's.
+    #[doc(hidden)]
+    fn child<'a>(&self, parent: &'a Parent) -> &'a Child;
+
+    /// How a reducer reaches the child's state.
+    #[doc(hidden)]
+    fn child_mut(self) -> ChildMut<Parent, Child>;
+}
+
+/// How a reducer reaches a child's state: see [`ChildPath`].
+#[doc(hidden)]
+pub enum ChildMut<Parent, Child> {
+    Plain(fn(&mut Parent) -> &mut Child),
+    Tracked(fn(&mut Parent) -> &mut Tracked<Child>),
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl<Root, Value> Sealed for super::KeyPath<Root, Value> {}
+}
+
+impl<Parent: 'static, Child: 'static> ChildPath<Parent, Child> for KeyPath<Parent, Child> {
+    fn child<'a>(&self, parent: &'a Parent) -> &'a Child {
+        (self.get)(parent)
+    }
+
+    fn child_mut(self) -> ChildMut<Parent, Child> {
+        ChildMut::Plain(self.get_mut)
+    }
+}
+
+impl<Parent: 'static, Child: 'static> ChildPath<Parent, Child> for KeyPath<Parent, Tracked<Child>> {
+    fn child<'a>(&self, parent: &'a Parent) -> &'a Child {
+        (self.get)(parent)
+    }
+
+    fn child_mut(self) -> ChildMut<Parent, Child> {
+        ChildMut::Tracked(self.get_mut)
     }
 }
 

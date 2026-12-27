@@ -181,7 +181,10 @@ mod test {
     #[test]
     fn extracts_matching_case() {
         let path = case!(Action::Child);
-        assert_eq!(path.extract(Action::Child(ChildAction::Tick)), Ok(ChildAction::Tick));
+        assert_eq!(
+            path.extract(Action::Child(ChildAction::Tick)),
+            Ok(ChildAction::Tick)
+        );
     }
 
     #[test]
@@ -236,6 +239,9 @@ mod test {
     #[test]
     fn usable_in_const_position() {
         const PATH: CasePath<Action, ChildAction> = case!(Action::Child);
-        assert_eq!(PATH.embed(ChildAction::Tick), Action::Child(ChildAction::Tick));
+        assert_eq!(
+            PATH.embed(ChildAction::Tick),
+            Action::Child(ChildAction::Tick)
+        );
     }
 }

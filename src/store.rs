@@ -9,7 +9,9 @@ use crate::case_path::CasePath;
 use crate::change_observer::ChangeObserver;
 use crate::engine::{Check, Engine, On, Watch};
 use crate::executor::Executor;
-use crate::key_path::KeyPath;
+use crate::key_path::ChildPath;
+use crate::observer::Observer;
+use crate::reader::{ReadCheck, Reader};
 use crate::reducer::Reducer;
 use crate::state_provider::{BorrowedState, StateProvider};
 
@@ -110,7 +112,9 @@ impl Drop for Running {
 trait Inner<State, Action>: Send + Sync {
     fn state(&self) -> BorrowedState<'_, State>;
     fn send(&self, action: Action);
-    fn observe(&self) -> watch::Receiver<u64>;
+    fn observe(&self) -> Observer<u64>;
+    /// The number of the engine underneath.
+    fn engine(&self) -> u64;
     /// Has the engine watch this store's state with `check`.
     fn watch(self: Arc<Self>, check: Check<State>);
 }
@@ -133,8 +137,12 @@ where
         self.engine.send(action);
     }
 
-    fn observe(&self) -> watch::Receiver<u64> {
+    fn observe(&self) -> Observer<u64> {
         self.engine.observe()
+    }
+
+    fn engine(&self) -> u64 {
+        self.engine.id()
     }
 
     fn watch(self: Arc<Self>, check: Check<State>) {
@@ -173,8 +181,12 @@ where
         self.parent.send((self.to_action)(action));
     }
 
-    fn observe(&self) -> watch::Receiver<u64> {
+    fn observe(&self) -> Observer<u64> {
         self.parent.observe()
+    }
+
+    fn engine(&self) -> u64 {
+        self.parent.engine()
     }
 
     fn watch(self: Arc<Self>, check: Check<ChildState>) {
@@ -226,8 +238,12 @@ where
         self.parent.send((self.to_action)(action));
     }
 
-    fn observe(&self) -> watch::Receiver<u64> {
+    fn observe(&self) -> Observer<u64> {
         self.parent.observe()
+    }
+
+    fn engine(&self) -> u64 {
+        self.parent.engine()
     }
 
     fn watch(self: Arc<Self>, check: Check<ChildState>) {
@@ -240,6 +256,29 @@ where
             state: PhantomData,
         }));
     }
+}
+
+/// Has the engine behind `store` work `project` out after each action, and
+/// tell of it when it has changed.
+fn watch_projection<State, Action, T>(
+    store: &Arc<dyn Inner<State, Action>>,
+    project: impl Fn(&State) -> T + Send + 'static,
+) -> Observer<T>
+where
+    State: 'static,
+    Action: 'static,
+    T: Clone + PartialEq + Send + Sync + 'static,
+{
+    let last = project(&store.state());
+    let (changed, changes) = watch::channel(last.clone());
+    // The engine looks once as it starts watching, so a change made since
+    // `last` was read is told of rather than missed.
+    store.clone().watch(Box::new(Projected {
+        project,
+        last,
+        changed,
+    }));
+    Observer::new(changes, store.engine())
 }
 
 /// A scoped store's watch, as its parent sees it: the child's check, shown
@@ -265,6 +304,10 @@ where
         if let Some(state) = (self.to_state)(state) {
             self.check.look(state);
         }
+    }
+
+    fn written(&mut self, written: &[u64]) {
+        self.check.written(written);
     }
 }
 
@@ -412,16 +455,45 @@ where
         self.inner.state()
     }
 
-    /// Queues an action to be reduced.
+    /// Sends an action to be reduced.
     ///
-    /// The action is reduced by the store's own task, not by this call, so
-    /// the state read back straight afterwards may not show it yet.
+    /// Called on the thread the store's loop runs on, it reduces the action
+    /// before it returns: the state read back straight afterwards shows it,
+    /// and observers have been told. That is how a user interface sends,
+    /// when the store was started on its main thread
+    /// ([`new_with_executor`](Store::new_with_executor)).
+    ///
+    /// Otherwise the action is queued, and the loop reduces it in its turn.
+    /// That is so when this is called
+    ///
+    /// - from any other thread, since reducers run only where the loop does;
+    /// - before the loop has run for the first time;
+    /// - while this thread holds what [`state`](Store::state) returned;
+    /// - from inside a reducer, or a projection given to
+    ///   [`observe_map`](Store::observe_map).
+    ///
+    /// Either way actions are reduced one at a time, in the order they were
+    /// sent: an action reduced here is reduced after everything queued
+    /// ahead of it.
     pub fn send(&self, action: Action) {
         self.inner.send(action);
     }
 
+    /// A reader of this store: something to read the state through that
+    /// tells when what was read has changed. See [`Reader`].
+    pub fn reader(&self) -> Reader<State, Action> {
+        Reader::new(self.clone())
+    }
+
+    /// Has the engine ask `check` after each action, and gives the number
+    /// of the engine.
+    pub(crate) fn watch_reads(&self, check: ReadCheck) -> u64 {
+        self.inner.clone().watch(Box::new(check));
+        self.inner.engine()
+    }
+
     /// Subscribes to state changes. See [`ChangeObserver`].
-    pub fn observe(&self) -> watch::Receiver<u64> {
+    pub fn observe(&self) -> Observer<u64> {
         self.inner.observe()
     }
 
@@ -429,7 +501,7 @@ where
     ///
     /// `project` works a value out of the state: a field, a count, a small
     /// view model. The receiver holds the latest one, and its
-    /// [`changed`](watch::Receiver::changed) resolves when an action has left
+    /// [`changed`](Observer::changed) resolves when an action has left
     /// the value different from what it was, not for every action as
     /// [`observe`](Store::observe) does. So a view is woken for the actions
     /// that matter to it, and can draw from the value without reading the
@@ -490,23 +562,11 @@ where
     ///
     /// The channel closes, as that of [`observe`](Store::observe) does. Like
     /// it, the receiver does not keep the store running.
-    pub fn observe_map<T>(
-        &self,
-        project: impl Fn(&State) -> T + Send + 'static,
-    ) -> watch::Receiver<T>
+    pub fn observe_map<T>(&self, project: impl Fn(&State) -> T + Send + 'static) -> Observer<T>
     where
         T: Clone + PartialEq + Send + Sync + 'static,
     {
-        let last = project(&self.state());
-        let (changed, changes) = watch::channel(last.clone());
-        // The engine looks once as it starts watching, so a change made
-        // since `last` was read is told of rather than missed.
-        self.inner.clone().watch(Box::new(Projected {
-            project,
-            last,
-            changed,
-        }));
-        changes
+        watch_projection(&self.inner, project)
     }
 
     /// Derives a store over a child's state and actions.
@@ -537,16 +597,21 @@ where
     /// ```rust ignore
     /// let child = store.scope_at(path!(State.child), case!(Action::Child));
     /// ```
+    ///
+    /// The path may be to the child's state held in a
+    /// [`Tracked`](crate::Tracked), as every field of a
+    /// [`state`](macro@crate::state) is: the store is still one over the
+    /// child's own state.
     pub fn scope_at<ChildState, ChildAction>(
         &self,
-        path: KeyPath<State, ChildState>,
+        path: impl ChildPath<State, ChildState>,
         case: CasePath<Action, ChildAction>,
     ) -> Store<ChildState, ChildAction>
     where
         ChildState: Send + Sync + 'static,
         ChildAction: Send + 'static,
     {
-        self.scope(path.get_fn(), case.embed_fn())
+        self.scope(move |state| path.child(state), case.embed_fn())
     }
 
     /// Derives a store over child state that may be absent — an `Option` field,
@@ -620,7 +685,7 @@ where
     Action: Send + 'static,
     State: Send + Sync + 'static,
 {
-    fn observe(&self) -> watch::Receiver<u64> {
+    fn observe(&self) -> Observer<u64> {
         Store::observe(self)
     }
 }

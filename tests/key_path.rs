@@ -92,7 +92,7 @@ impl Reducer for Feature {
     }
 }
 
-async fn settled<T>(mut changes: tokio::sync::watch::Receiver<T>, done: impl Fn(&T) -> bool) {
+async fn settled<T>(mut changes: tca::Observer<T>, done: impl Fn(&T) -> bool) {
     let wait = async {
         while !done(&changes.borrow_and_update()) {
             changes.changed().await.expect("the store stopped");

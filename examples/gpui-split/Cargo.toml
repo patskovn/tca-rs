@@ -1,0 +1,22 @@
+# A crate of its own, so that building or testing tca-rs does not build GPUI.
+# From this directory: `cargo run` opens the window, `cargo test` drives it
+# without one.
+[package]
+name = "tca-gpui-split"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+gpui = "0.3.0"
+# `font-kit` is what draws text on macOS; without it the window has none.
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
+gpui-component = "1.0.0"
+# `ScrollBounce`, which gpui-component is built on and does not export.
+gpui-base = "1.0.0"
+tca = { package = "tca-rs", path = "../.." }
+
+[dev-dependencies]
+gpui = { version = "0.3.0", features = ["test-support"] }

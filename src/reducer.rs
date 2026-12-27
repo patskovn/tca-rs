@@ -252,16 +252,17 @@ mod test {
         let shared = std::sync::Arc::new(OnlyA);
         let boxed: Box<dyn Reducer<State = State, Action = Action>> = Box::new(OnlyA);
 
-        let reducer = (&owned)
-            .then(shared.clone())
-            .then(boxed)
-            .or_else(|state: &mut State, action| {
-                match action {
-                    Action::B => state.b += 1,
-                    Action::A => unreachable!("claimed by the first OnlyA"),
-                }
-                Effect::none()
-            });
+        let reducer =
+            (&owned)
+                .then(shared.clone())
+                .then(boxed)
+                .or_else(|state: &mut State, action| {
+                    match action {
+                        Action::B => state.b += 1,
+                        Action::A => unreachable!("claimed by the first OnlyA"),
+                    }
+                    Effect::none()
+                });
 
         let mut state = State::default();
         reducer.reduce(&mut state, Action::A);

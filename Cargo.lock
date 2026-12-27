@@ -705,7 +705,17 @@ dependencies = [
  "futures",
  "log",
  "parking_lot",
+ "tca-rs-macros",
  "tokio",
+]
+
+[[package]]
+name = "tca-rs-macros"
+version = "0.4.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]

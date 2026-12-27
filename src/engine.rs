@@ -1,13 +1,24 @@
-//! What runs a root store: one task that owns the queue of actions, reduces
-//! them one at a time, and starts and cancels the effects they ask for.
+//! What runs a root store: the queue of actions, and what reduces them one
+//! at a time and starts and cancels the effects they ask for.
+//!
+//! Two things reduce. The loop does: one task, on the store's executor,
+//! which reduces what is queued. And a `send` does, there and then, when it
+//! is called on the thread the loop runs on and nothing stands in its way:
+//! the action has been reduced by the time `send` returns. That is the case
+//! for what a user interface sends, when the loop is on its main thread. A
+//! `send` from any other thread queues its action, as an effect's always
+//! is, so reducers still run only where the executor put the loop.
+//!
+//! Whichever it is holds [`Live`] while it reduces, so actions are reduced
+//! one at a time, and in the order they were sent.
 
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
@@ -16,6 +27,8 @@ use crate::action_sender::{ActionSender, AnyActionSender};
 use crate::cancellation::{CancelKey, Registry, Tags, Token};
 use crate::effect::{AsyncAction, AsyncActionJob, Effect, EffectValue};
 use crate::executor::{Executor, Handle, Spawner, Started, said, spawn_loop};
+use crate::observer::{Observer, borrowed_here};
+use crate::recording::Writes;
 use crate::reducer::Reducer;
 use crate::state_provider::BorrowedState;
 
@@ -44,8 +57,8 @@ const KEPT: usize = 256;
 /// The part of a store every handle shares.
 ///
 /// The queue's receiving end and the sending end of the change channel are
-/// not here: the loop task owns them. So however the loop ends — the store
-/// quits, its last handle is dropped, a reducer panics — both close with it,
+/// in [`Live`], which is dropped when the store stops, however it stops: it
+/// quits, its last handle is dropped, a reducer panics. Both close with it,
 /// and from then on senders are refused and observers are told.
 pub(crate) struct Engine<State, Action: Send + 'static> {
     state: parking_lot::RwLock<State>,
@@ -57,6 +70,54 @@ pub(crate) struct Engine<State, Action: Send + 'static> {
     /// Whether it has been logged that the store stopped taking actions.
     refusal_logged: AtomicBool,
     watchers: Watchers<State>,
+    /// Which engine this is, of all there have been.
+    id: u64,
+    /// The thread the loop was last run on, by [`this_thread`]. Nought
+    /// until it has run once.
+    loop_thread: AtomicU64,
+    /// What reducing needs, held by whoever is reducing. `None` once the
+    /// store has stopped.
+    live: parking_lot::Mutex<Option<Live<State, Action>>>,
+}
+
+/// What it takes to reduce an action and do what it asks for. There is one,
+/// behind a lock: the loop takes it for a turn, and so does a `send` that
+/// reduces its action itself.
+struct Live<State, Action: Send + 'static> {
+    queued: mpsc::UnboundedReceiver<Queued<Action>>,
+    changed: watch::Sender<u64>,
+    spawner: Spawner,
+    /// Dropped with this, which ends whatever is still running.
+    effects: InFlight,
+    registry: Registry,
+    pass: Pass<Action>,
+    generation: u64,
+    /// The projections being watched. Dropped with this, which is how their
+    /// observers learn the store has stopped.
+    watching: Vec<Check<State>>,
+    /// The loop, where it waits for the queue: woken when the store is
+    /// stopped by something other than itself, so that it ends.
+    loop_waker: Option<Waker>,
+}
+
+/// A number for the calling thread, never nought. `ThreadId` cannot be kept
+/// in an atomic.
+fn this_thread() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static THIS: u64 = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+    THIS.with(|this| *this)
+}
+
+/// How a turn ended.
+enum Turn {
+    /// Nothing is left waiting.
+    Done,
+    /// More may be waiting, and the turn has had its time.
+    OutOfTime,
+    /// The store is to stop.
+    Quit,
 }
 
 /// An action waiting to be reduced.
@@ -79,6 +140,10 @@ where
         let (queue, queued) = mpsc::unbounded_channel();
         let (changed, changes) = watch::channel(0u64);
 
+        let spawner = match &on {
+            On::Tokio(runtime) => Spawner::Tokio((*runtime).clone()),
+            On::Executor(executor) => Spawner::Other(executor.clone()),
+        };
         let engine = Arc::new(Self {
             state: parking_lot::RwLock::new(state),
             reducer: Box::new(reducer),
@@ -86,18 +151,27 @@ where
             changes,
             refusal_logged: AtomicBool::new(false),
             watchers: Watchers::default(),
+            id: {
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            },
+            loop_thread: AtomicU64::new(0),
+            live: parking_lot::Mutex::new(Some(Live {
+                queued,
+                changed,
+                spawner: spawner.clone(),
+                effects: InFlight::default(),
+                registry: Registry::default(),
+                pass: Pass::new(),
+                generation: 0,
+                watching: Vec::new(),
+                loop_waker: None,
+            })),
         });
         let close = CloseOnStop(engine.clone());
         let run_loop = match on {
-            On::Tokio(runtime) => Handle::Tokio(
-                runtime
-                    .spawn(run(close, queued, changed, Spawner::Tokio))
-                    .abort_handle(),
-            ),
-            On::Executor(executor) => {
-                let effects = Spawner::Other(executor.clone());
-                spawn_loop(&*executor, Box::pin(run(close, queued, changed, effects)))
-            }
+            On::Tokio(runtime) => Handle::Tokio(runtime.spawn(run(close, spawner)).abort_handle()),
+            On::Executor(executor) => spawn_loop(&*executor, Box::pin(run(close, spawner))),
         };
         (engine, run_loop)
     }
@@ -118,10 +192,18 @@ impl<State, Action: Send + 'static> Engine<State, Action> {
         parking_lot::RwLockReadGuard::map(self.state.read_recursive(), |state| state)
     }
 
+    /// Reduces `action` before returning, if nothing stands in the way, and
+    /// queues it for the loop if something does.
     pub(crate) fn send(&self, action: Action) {
-        if self.queue.send(Queued { action, from: None }).is_err()
-            && !self.refusal_logged.swap(true, Ordering::Relaxed)
+        if let Err(action) = self.reduce_now(action)
+            && self.queue.send(Queued { action, from: None }).is_err()
         {
+            self.refuse();
+        }
+    }
+
+    fn refuse(&self) {
+        if !self.refusal_logged.swap(true, Ordering::Relaxed) {
             log::warn!(
                 "action sent to a store that is no longer running; dropping it, and \
                  any sent from now on"
@@ -129,12 +211,182 @@ impl<State, Action: Send + 'static> Engine<State, Action> {
         }
     }
 
-    pub(crate) fn observe(&self) -> watch::Receiver<u64> {
+    /// Reduces `action` on this thread, after whatever was queued ahead of
+    /// it. Hands it back if that cannot be done without waiting.
+    fn reduce_now(&self, action: Action) -> Result<(), Action> {
+        // Reducers run where the executor put the loop, and nowhere else.
+        if self.loop_thread.load(Ordering::Relaxed) != this_thread() {
+            return Err(action);
+        }
+        self.nothing_borrowed_here();
+        // Someone is reading the state, or writing it. It may be this very
+        // thread, holding what `state` gave it: waiting for that to be let
+        // go of would be waiting for ourselves.
+        if self.state.is_locked() {
+            return Err(action);
+        }
+        // Something is reducing already: the loop, another thread's `send`,
+        // or this thread, calling `send` from inside a reducer.
+        let Some(mut guard) = self.live.try_lock() else {
+            return Err(action);
+        };
+        let Some(live) = guard.as_mut() else {
+            self.refuse();
+            return Ok(());
+        };
+
+        let mut own = Some(Queued { action, from: None });
+        // A reducer's panic stops the store, as it does in the loop, and
+        // goes no further: not into whatever called `send`.
+        let turn = catch_unwind(AssertUnwindSafe(|| self.turn(live, None, &mut own)));
+        match turn {
+            Ok(Turn::Done | Turn::OutOfTime) => {}
+            Ok(Turn::Quit) => self.stopped(guard.take(), guard),
+            Err(panic) => {
+                log::error!("reducer panicked: {}; the store has stopped", said(&*panic));
+                self.stopped(guard.take(), guard);
+            }
+        }
+        Ok(())
+    }
+
+    /// One turn of reducing: `first`, then what is waiting on the queue.
+    ///
+    /// The loop gives the action it was woken by as `first`, and its turn
+    /// goes on until the queue is empty or the turn has had its time. A
+    /// `send` gives its action as `own`: the turn reduces what is queued
+    /// ahead of it, then it, and ends there, however long that takes, since
+    /// the sender is waiting on it.
+    fn turn(
+        &self,
+        live: &mut Live<State, Action>,
+        first: Option<Queued<Action>>,
+        own: &mut Option<Queued<Action>>,
+    ) -> Turn {
+        let Live {
+            queued,
+            changed,
+            spawner,
+            effects,
+            registry,
+            pass,
+            generation,
+            watching,
+            ..
+        } = live;
+        let sliced = own.is_none();
+        let mut ended = false;
+        let mut pull = |queued: &mut mpsc::UnboundedReceiver<Queued<Action>>| {
+            if ended {
+                return None;
+            }
+            queued.try_recv().ok().or_else(|| {
+                ended = !sliced;
+                own.take()
+            })
+        };
+
+        let told = *generation;
+        let mut taken = 0usize;
+        let mut backlog_since: Option<Instant> = None;
+        let mut turn = Turn::Done;
+        let mut next = first.or_else(|| pull(queued));
+        while let Some(Queued { action, from }) = next.take() {
+            // Asked here, off the queue, because an effect can be cancelled
+            // with its actions already queued behind the one that cancels
+            // it. Those are no longer wanted.
+            if !from.as_ref().is_some_and(|effect| effect.is_cancelled()) {
+                self.reduce(action, from.as_ref().map(|effect| effect.tags()), pass);
+                if let Some(effect) = from {
+                    registry.release(effect);
+                }
+                *generation += 1;
+                // Observers hear of the first change at once, so they can
+                // be on their way while the rest are reduced.
+                if *generation == told + 1 {
+                    self.tell(changed, *generation, watching, &mut pass.written);
+                }
+                if pass
+                    .finish(&self.queue, spawner, effects, registry)
+                    .is_break()
+                {
+                    turn = Turn::Quit;
+                    break;
+                }
+            }
+            taken += 1;
+            if sliced
+                && taken.is_multiple_of(CLOCK_EVERY)
+                && backlog_since.is_some_and(|since| since.elapsed() >= SLICE)
+            {
+                turn = Turn::OutOfTime;
+                break;
+            }
+            next = pull(queued);
+            // An action on its own, which is how an application sends them,
+            // never looks at the clock.
+            if taken == 1 && next.is_some() {
+                backlog_since = Some(Instant::now());
+            }
+        }
+        // And of the last, if others followed. They could not have told
+        // the ones in between apart: `watch` keeps only the latest, and
+        // telling them costs more than most reducers do.
+        if *generation > told + 1 {
+            self.tell(changed, *generation, watching, &mut pass.written);
+        }
+        pass.trim();
+        turn
+    }
+
+    /// The store has stopped: closes what is watching it, and lets go of
+    /// `live`, which ends its effects and tells its observers.
+    fn stopped(
+        &self,
+        live: Option<Live<State, Action>>,
+        guard: parking_lot::MutexGuard<'_, Option<Live<State, Action>>>,
+    ) {
+        drop(guard);
+        self.watchers.close();
+        if let Some(mut live) = live {
+            let waiting = live.loop_waker.take();
+            // Outside the lock: it holds whatever the effects captured.
+            drop(live);
+            if let Some(waiting) = waiting {
+                waiting.wake();
+            }
+        }
+    }
+
+    fn stop(&self) {
+        let mut guard = self.live.lock();
+        let live = guard.take();
+        self.stopped(live, guard);
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(crate) fn observe(&self) -> Observer<u64> {
         let mut changes = self.changes.clone();
         // A clone has seen what the original has, which is nothing at all.
         // Start it from now, so it wakes only for what happens next.
         changes.mark_unchanged();
-        changes
+        Observer::new(changes, self.id)
+    }
+
+    /// Panics if this thread holds a value borrowed from one of the store's
+    /// observers. Telling them waits for it to be let go of, and the thread
+    /// that would let go of it is the one that would be waiting.
+    fn nothing_borrowed_here(&self) {
+        assert!(
+            !borrowed_here(self.id),
+            "an action is to be reduced on a thread that holds a value borrowed from \
+             one of the store's observers (`Observer::borrow`). Telling the observers \
+             would wait for it for ever: let go of the value before sending, or before \
+             the next `.await`"
+        );
     }
 
     /// Starts watching the state with `check`. See [`Check`].
@@ -148,10 +400,14 @@ impl<State, Action: Send + 'static> Engine<State, Action> {
         changed: &watch::Sender<u64>,
         generation: u64,
         watching: &mut Vec<Check<State>>,
+        written: &mut Vec<u64>,
     ) {
         changed.send_replace(generation);
         self.watchers.take(watching);
-        check(watching, &self.state);
+        written.sort_unstable();
+        written.dedup();
+        check(watching, &self.state, written);
+        written.clear();
     }
 
     /// Reduces `action` and everything it synchronously sends, depth first,
@@ -163,6 +419,13 @@ impl<State, Action: Send + 'static> Engine<State, Action> {
     /// action starts is started under the same ids. They are only cloned if
     /// it does start something.
     fn reduce(&self, action: Action, under: Option<&Arc<Tags>>, pass: &mut Pass<Action>) {
+        // What the reducers write of the tracked state, for the readers.
+        let writes = Writes::begin();
+        self.reduce_all(action, under, pass);
+        writes.finish(&mut pass.written);
+    }
+
+    fn reduce_all(&self, action: Action, under: Option<&Arc<Tags>>, pass: &mut Pass<Action>) {
         let mut state = self.state.write();
         let mut effect = self.reducer.reduce(&mut state, action);
 
@@ -269,6 +532,8 @@ struct Pass<Action: Send + 'static> {
     walk: Vec<Walk<Action>>,
     /// What to do once the state lock is released, in order.
     after: Vec<After<Action>>,
+    /// The tracked values written since observers were last told.
+    written: Vec<u64>,
 }
 
 impl<Action: Send + 'static> Pass<Action> {
@@ -276,6 +541,7 @@ impl<Action: Send + 'static> Pass<Action> {
         Self {
             walk: Vec::new(),
             after: Vec::new(),
+            written: Vec::new(),
         }
     }
 
@@ -286,6 +552,9 @@ impl<Action: Send + 'static> Pass<Action> {
         }
         if self.after.capacity() > KEPT {
             self.after.shrink_to(KEPT);
+        }
+        if self.written.capacity() > KEPT {
+            self.written.shrink_to(KEPT);
         }
     }
 
@@ -354,6 +623,11 @@ pub(crate) trait Watch<State>: Send {
     /// Given the state, works out its value, and if that differs from the
     /// last one tells whoever is watching.
     fn look(&mut self, state: &State);
+
+    /// Given the tracked values written since it was last asked, sorted and
+    /// each once. For a [`Reader`](crate::Reader), which goes by these and
+    /// not by the state.
+    fn written(&mut self, _written: &[u64]) {}
 }
 
 pub(crate) type Check<State> = Box<dyn Watch<State>>;
@@ -434,7 +708,11 @@ impl<State> Watchers<State> {
 
 /// Shows the state to everything watching it, and lets go of what no one is
 /// watching through any more.
-fn check<State>(watching: &mut Vec<Check<State>>, state: &parking_lot::RwLock<State>) {
+fn check<State>(
+    watching: &mut Vec<Check<State>>,
+    state: &parking_lot::RwLock<State>,
+    written: &[u64],
+) {
     if watching.is_empty() {
         return;
     }
@@ -444,6 +722,9 @@ fn check<State>(watching: &mut Vec<Check<State>>, state: &parking_lot::RwLock<St
             return false;
         }
         check.look(&state);
+        if !written.is_empty() {
+            check.written(written);
+        }
         true
     });
 }
@@ -458,7 +739,7 @@ struct CloseOnStop<State, Action: Send + 'static>(Arc<Engine<State, Action>>);
 
 impl<State, Action: Send + 'static> Drop for CloseOnStop<State, Action> {
     fn drop(&mut self) {
-        self.0.watchers.close();
+        self.0.stop();
     }
 }
 
@@ -497,87 +778,51 @@ impl Drop for InFlight {
     }
 }
 
-async fn run<State, Action>(
-    close: CloseOnStop<State, Action>,
-    mut queued: mpsc::UnboundedReceiver<Queued<Action>>,
-    changed: watch::Sender<u64>,
-    spawner: Spawner,
-) where
+/// The loop: waits for the queue, and takes a turn at each action it is
+/// woken by. It reduces what `send` could not reduce itself, and all that
+/// effects send.
+async fn run<State, Action>(close: CloseOnStop<State, Action>, spawner: Spawner)
+where
     Action: Send + 'static,
     State: Send + Sync + 'static,
 {
     let engine = &close.0;
-    // Dropped with the loop, which ends whatever is still running.
-    let mut effects = InFlight::default();
-    let mut registry = Registry::default();
-    let mut pass = Pass::new();
-    let mut generation = 0u64;
-    // The projections being watched. Dropped with the loop, which is how
-    // their observers learn the store has stopped.
-    let mut watching: Vec<Check<State>> = Vec::new();
-
-    // Ends when every sender is gone. The engine holds one, so in practice
-    // the loop is ended from outside, or by a quit.
-    while let Some(first) = queued.recv().await {
-        // A turn: this action, and those already waiting behind it, until
-        // the queue is empty or the turn has had its time.
-        let told = generation;
-        let mut taken = 0usize;
-        let mut backlog_since: Option<Instant> = None;
-        let mut out_of_time = false;
-        let mut quit = false;
-        let mut next = Some(first);
-        while let Some(Queued { action, from }) = next.take() {
-            // Asked here, off the queue, because an effect can be cancelled
-            // with its actions already queued behind the one that cancels
-            // it. Those are no longer wanted.
-            if !from.as_ref().is_some_and(|effect| effect.is_cancelled()) {
-                engine.reduce(action, from.as_ref().map(|effect| effect.tags()), &mut pass);
-                if let Some(effect) = from {
-                    registry.release(effect);
+    loop {
+        // The queue is read and the turn taken under one hold of the lock,
+        // so that nothing sent after an action can be reduced before it.
+        let turn = std::future::poll_fn(|cx| {
+            engine.loop_thread.store(this_thread(), Ordering::Relaxed);
+            let mut guard = engine.live.lock();
+            let Some(live) = guard.as_mut() else {
+                return Poll::Ready(Turn::Quit);
+            };
+            // Ends when every sender is gone. The engine holds one, so in
+            // practice the loop is ended from outside, or by a quit.
+            match live.queued.poll_recv(cx) {
+                Poll::Ready(Some(first)) => {
+                    engine.nothing_borrowed_here();
+                    Poll::Ready(engine.turn(live, Some(first), &mut None))
                 }
-                generation += 1;
-                // Observers hear of the first change at once, so they can
-                // be on their way while the rest are reduced.
-                if generation == told + 1 {
-                    engine.tell(&changed, generation, &mut watching);
-                }
-                if pass
-                    .finish(&engine.queue, &spawner, &mut effects, &mut registry)
-                    .is_break()
-                {
-                    quit = true;
-                    break;
+                Poll::Ready(None) => Poll::Ready(Turn::Quit),
+                Poll::Pending => {
+                    if !live
+                        .loop_waker
+                        .as_ref()
+                        .is_some_and(|waker| waker.will_wake(cx.waker()))
+                    {
+                        live.loop_waker = Some(cx.waker().clone());
+                    }
+                    Poll::Pending
                 }
             }
-            taken += 1;
-            if taken.is_multiple_of(CLOCK_EVERY)
-                && backlog_since.is_some_and(|since| since.elapsed() >= SLICE)
-            {
-                out_of_time = true;
-                break;
-            }
-            next = queued.try_recv().ok();
-            // An action on its own, which is how an application sends them,
-            // never looks at the clock.
-            if taken == 1 && next.is_some() {
-                backlog_since = Some(Instant::now());
-            }
-        }
-        // And of the last, if others followed. They could not have told
-        // the ones in between apart: `watch` keeps only the latest, and
-        // telling them costs more than most reducers do.
-        if generation > told + 1 {
-            engine.tell(&changed, generation, &mut watching);
-        }
-        if quit {
-            break;
-        }
-        pass.trim();
-        if out_of_time {
+        })
+        .await;
+        match turn {
+            Turn::Done => {}
             // More may be waiting. Reading the queue with `try_recv` spends
             // none of the task's budget, so make way here.
-            spawner.make_way().await;
+            Turn::OutOfTime => spawner.make_way().await,
+            Turn::Quit => break,
         }
     }
 }
@@ -656,6 +901,10 @@ mod test {
     fn poll_once(running: &mut Running) -> Poll<()> {
         let mut cx = Context::from_waker(std::task::Waker::noop());
         Pin::new(running).poll(&mut cx)
+    }
+
+    fn tokio_spawner() -> Spawner {
+        Spawner::Tokio(tokio::runtime::Handle::current())
     }
 
     fn token() -> Arc<Token> {
@@ -750,7 +999,7 @@ mod test {
         state: &parking_lot::RwLock<u32>,
     ) {
         watchers.take(watching);
-        check(watching, state);
+        check(watching, state, &[]);
     }
 
     #[test]
@@ -894,7 +1143,7 @@ mod test {
     async fn effects_that_have_ended_do_not_pile_up() {
         let mut effects = InFlight::default();
         for _ in 0..10_000 {
-            effects.add(Spawner::Tokio.spawn(Box::pin(async {})));
+            effects.add(tokio_spawner().spawn(Box::pin(async {})));
             tokio::task::yield_now().await;
         }
         assert!(effects.effects.len() <= 128, "{}", effects.effects.len());
@@ -905,7 +1154,7 @@ mod test {
         let mut effects = InFlight::default();
         let running: Vec<_> = (0..500)
             .map(|_| {
-                let effect = Spawner::Tokio.spawn(std::future::pending::<()>());
+                let effect = tokio_spawner().spawn(std::future::pending::<()>());
                 let handle = effect.handle();
                 effects.add(effect);
                 handle
